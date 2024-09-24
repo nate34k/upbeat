@@ -49,6 +49,10 @@ struct Args {
     /// Announce URL for the torrent
     #[arg(short, long)]
     announce_url: String,
+
+    /// Imgur client ID
+    #[arg(long)]
+    imgur_client_id: String,
 }
 
 #[tokio::main]
@@ -73,6 +77,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", "-".repeat(80));
         println!("Processing album: {:?}", album_folder);
 
+        // Check for spectrograms and generate if needed
+        match check_and_generate_spectrograms(&album_folder) {
+            Ok(_) => println!("Spectrograms check passed."),
+            Err(e) => {
+                eprintln!("Error with spectrograms: {}. Skipping this album.", e);
+                continue;
+            }
+        }
+
         // Check folder structure
         match check_folder_structure(&album_folder) {
             Ok(_) => println!("Folder structure is correct."),
@@ -94,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        let image_url = match upload_cover_to_imgur(&album_folder, dry_run).await {
+        let image_url = match upload_cover_to_imgur(&album_folder, args.imgur_client_id.clone(), dry_run).await {
             Ok(url) => url,
             Err(e) => {
                 eprintln!(
@@ -108,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Modify the album naming format to Artist - Album (Year) {Web} [Bitrate Khz]
         let new_album_folder_name = format!(
-            "{} - {} ({}) {{Web}} [{} {}]",
+            "{} - {} ({}) {{Web}} [FLAC {} {}]",
             album_info.artist,
             album_info.album,
             album_info.year,
@@ -599,6 +612,7 @@ enum ImgurError {
 
 async fn upload_cover_to_imgur(
     album_folder: &Path,
+    imgur_client_id: String,
     dry_run: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if dry_run {
@@ -628,7 +642,7 @@ async fn upload_cover_to_imgur(
 
     let response = client
         .post("https://api.imgur.com/3/image")
-        .header("Authorization", "Client-ID xxx") // Replace with your Imgur client ID
+        .header("Authorization", format!("Client-ID {}", imgur_client_id)) // Replace with your Imgur client ID
         .multipart(form)
         .send()
         .await?
@@ -713,4 +727,60 @@ async fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: Stri
     }
 
     Ok(torrent_path)
+}
+
+fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let album_name = album_folder.file_name().unwrap().to_str().unwrap();
+    let spectrograms_dir = album_folder.parent().unwrap().join(format!("{}-spectrograms", album_name));
+
+    if !spectrograms_dir.exists() {
+        println!("Spectrograms directory not found. Generating spectrograms...");
+
+        // Create spectrograms directory
+        fs::create_dir(&spectrograms_dir)?;
+
+        // Find all audio files in the album folder
+        let audio_files: Vec<_> = fs::read_dir(album_folder)?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if path.is_file() && matches!(path.extension()?.to_str()?, "wav" | "mp3" | "flac" | "ogg" | "m4a") {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if audio_files.is_empty() {
+            return Err("No audio files found in the album folder".into());
+        }
+
+        // Generate spectrograms for each audio file
+        for file in audio_files {
+            let output_file = spectrograms_dir.join(file.file_stem().unwrap()).with_extension("png");
+            let status = Command::new("sox")
+                .arg(&file)
+                .arg("-n")
+                .arg("spectrogram")
+                .arg("-o")
+                .arg(&output_file)
+                .status()?;
+
+            if !status.success() {
+                return Err(format!("Failed to generate spectrogram for {:?}", file).into());
+            }
+        }
+
+        println!("Spectrograms generated in {:?}", spectrograms_dir);
+        println!("Please check the spectrograms before proceeding with the upload.");
+        println!("Press Enter to continue or Ctrl+C to exit.");
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+
+        Ok(())
+    } else {
+        println!("Spectrograms directory found: {:?}", spectrograms_dir);
+        Ok(())
+    }
 }
