@@ -1,0 +1,716 @@
+use clap::Parser;
+use image::ImageFormat;
+use image::ImageReader;
+use musicbrainz_rs::entity::relations::RelationContent;
+use musicbrainz_rs::entity::release;
+use musicbrainz_rs::entity::release::Release;
+use musicbrainz_rs::prelude::*;
+use reqwest;
+use serde_json::Value;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::StandardTagKey;
+use symphonia::core::probe::Hint;
+use tokio;
+use dialoguer::Select;
+
+mod genre_mapping;
+mod ops_api;
+
+use genre_mapping::map_genre_to_ops_tag;
+use ops_api::{AlbumInfo, OpsAPI};
+
+/// Uploads to Ops
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Directory of the .torrent and album
+    #[arg(short, long)]
+    directory: PathBuf,
+
+    /// OPS API key
+    #[arg(short, long)]
+    ops_key: String,
+
+    /// Dry Run (Does not upload file)
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
+    /// Destination directory for processed albums
+    #[arg(long)]
+    destination: PathBuf,
+
+    /// Announce URL for the torrent
+    #[arg(short, long)]
+    announce_url: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+
+    let dir = &args.directory;
+    let api_token = &args.ops_key;
+    let dry_run = args.dry_run;
+    let destination = &args.destination;
+    let announce_url = args.announce_url;
+
+    if !check_imdl_installed() {
+        return Err("imdl is not installed. Please install it and try again.".into());
+    }
+
+    let api = OpsAPI::new(api_token, "https://orpheus.network");
+
+    let album_folders = scan_directory(dir)?;
+
+    for album_folder in album_folders {
+        println!("{}", "-".repeat(80));
+        println!("Processing album: {:?}", album_folder);
+
+        // Check folder structure
+        match check_folder_structure(&album_folder) {
+            Ok(_) => println!("Folder structure is correct."),
+            Err(e) => {
+                eprintln!("Error in folder structure: {}. Skipping this album.", e);
+                continue;
+            }
+        }
+
+        let album_info = match extract_album_info(&album_folder).await {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!(
+                    "Error extracting album info for {:?}: {}.",
+                    album_folder, e
+                );
+                println!("Skipping this album.");
+                continue;
+            }
+        };
+
+        let image_url = match upload_cover_to_imgur(&album_folder, dry_run).await {
+            Ok(url) => url,
+            Err(e) => {
+                eprintln!(
+                    "Error uploading cover image for {:?}: {}.",
+                    album_folder, e
+                );
+                println!("Skipping this album.");
+                continue;
+            }
+        };
+
+        // Modify the album naming format to Artist - Album (Year) {Web} [Bitrate Khz]
+        let new_album_folder_name = format!(
+            "{} - {} ({}) {{Web}} [{} {}]",
+            album_info.artist,
+            album_info.album,
+            album_info.year,
+            album_info.bitrate_int,
+            album_info.sample_rate
+        );
+
+        match fs::rename(&album_folder, dir.join(&new_album_folder_name)) {
+            Ok(_) => println!("Renamed album folder to: {:?}", new_album_folder_name),
+            Err(e) => {
+                eprintln!("Error renaming album folder: {}", e);
+                println!("Skipping this album.");
+                continue;
+            }
+        }
+
+        let album_folder = dir.join(&new_album_folder_name);
+
+        let torrent_file: PathBuf;
+
+        // Check if the torrent file already exists
+        if check_if_torrent_file_exists(&album_folder, &new_album_folder_name).await? {
+            // Verify the torrent file
+            match verify_torrent_file(&album_folder, &new_album_folder_name).await {
+                Ok(_) => {
+                    println!("Verified existing torrent file.");
+                    torrent_file = album_folder.parent().unwrap().join(format!("{}.torrent", new_album_folder_name));
+                    println!("Using existing torrent file: {:?}", torrent_file);
+                },
+                Err(e) => {
+                    eprintln!("Error verifying existing torrent file: {}", e);
+                    println!("Skipping this album.");
+                    continue;
+                }
+            }
+        } else {
+            // Create torrent file
+            torrent_file = match create_torrent(&album_folder, dir, announce_url.clone()).await {
+                Ok(path) => {
+                    println!("Created torrent file: {:?}", path);
+                    path
+                },
+                Err(e) => {
+                    eprintln!(
+                        "Error creating torrent file for {:?}: {}.",
+                        album_folder, e
+                    );
+                    println!("Skipping this album.");
+                    continue;
+                }
+            };
+        }
+
+
+        match api
+            .upload_torrent(&torrent_file, album_info, image_url, dry_run)
+            .await
+        {
+            Ok(_) => {
+                println!("Successfully processed album: {:?}", album_folder);
+                
+                if !dry_run {
+                    let dest_album_path = destination.join(album_folder.file_name().unwrap());
+                    if !dest_album_path.exists() {
+                        match move_file_with_retry(&album_folder, &dest_album_path, 5, Duration::from_secs(1)).await {
+                            Ok(_) => println!("Moved album to destination: {:?}", dest_album_path),
+                            Err(e) => {
+                                eprintln!("Error moving album to destination: {}", e);
+                                continue;
+                            }
+                        }
+                    } else {
+                        println!("Album already exists in destination. Skipping move.");
+                    }
+                
+                    // Move the torrent file to be next to the album folder, not inside it
+                    let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
+                    match move_file_with_retry(&torrent_file, &dest_torrent_path, 5, Duration::from_secs(1)).await {
+                        Ok(_) => println!("Moved torrent to destination: {:?}", dest_torrent_path),
+                        Err(e) => {
+                            eprintln!("Error moving torrent to destination after retries: {}", e);
+                            // If we can't move the torrent, we should try to move the album folder back
+                            if let Err(move_back_err) = fs::rename(&dest_album_path, &album_folder) {
+                                eprintln!("Failed to move album folder back after torrent move failure: {}", move_back_err);
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    println!("Dry run: Would move album to {:?}", destination.join(album_folder.file_name().unwrap()));
+                    println!("Dry run: Would move torrent to {:?}", destination.join(torrent_file.file_name().unwrap()));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "Error uploading torrent for {:?}: {}.",
+                    album_folder, e
+                );
+                println!("Skipping this album.");
+                continue;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_folder_structure(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let entries: Vec<_> = fs::read_dir(album_folder)?.collect::<Result<_, _>>()?;
+
+    let cover_file = find_cover_file(&entries)?;
+    let flac_files = find_flac_files(&entries);
+    let unexpected_files: Vec<_> = find_unexpected_files(&entries, &cover_file, &flac_files);
+
+    if flac_files.is_empty() {
+        return Err("No FLAC files found in the album folder".into());
+    }
+
+    if !unexpected_files.is_empty() {
+        let unexpected_files_str = unexpected_files.join(", ");
+        return Err(format!("Unexpected files found: {}", unexpected_files_str).into());
+    }
+
+    Ok(())
+}
+
+fn find_cover_file(entries: &[fs::DirEntry]) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let cover_files: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            let path = entry.path();
+            let is_file = path.is_file();
+            let is_cover_name = path.file_stem().map_or(false, |name| name == "cover");
+            let is_image_ext = path.extension().map_or(false, |ext| {
+                let ext = ext.to_str().unwrap_or("").to_lowercase();
+                ext == "jpg" || ext == "jpeg" || ext == "png"
+            });
+            is_file && is_cover_name && is_image_ext
+        })
+        .map(|entry| entry.path())
+        .collect();
+
+    match cover_files.len() {
+        0 => Err("No cover image found".into()),
+        1 => Ok(cover_files[0].clone()),
+        _ => Err("Multiple cover images found".into()),
+    }
+}
+
+fn find_flac_files(entries: &[fs::DirEntry]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.path().is_file() && entry.path().extension().map_or(false, |ext| ext == "flac")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn find_unexpected_files(
+    entries: &[fs::DirEntry],
+    cover_file: &Path,
+    flac_files: &[PathBuf],
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path != *cover_file && !flac_files.contains(&path) {
+                Some(path.file_name().unwrap().to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+async fn move_file_with_retry(
+    src: &Path,
+    dst: &Path,
+    max_retries: u32,
+    delay: Duration,
+) -> std::io::Result<()> {
+    for attempt in 1..=max_retries {
+        match fs::rename(src, dst) {
+            Ok(_) => {
+                println!("Moved file to destination: {:?}", dst);
+                return Ok(());
+            }
+            Err(e) if attempt < max_retries => {
+                eprintln!(
+                    "Error moving file (attempt {}): {}. Retrying...",
+                    attempt, e
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "Failed to move file after maximum retries",
+    ))
+}
+
+fn scan_directory(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut album_folders = Vec::new();
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            // Check if the directory name ends with "-spectrograms"
+            if let Some(dir_name) = path.file_name() {
+                if !dir_name.to_str().unwrap_or("").ends_with("-spectrograms") {
+                    album_folders.push(path);
+                }
+            }
+        }
+    }
+
+    if album_folders.is_empty() {
+        Err("No album folders found in directory".into())
+    } else {
+        Ok(album_folders)
+    }
+}
+
+async fn extract_album_info(album_folder: &Path) -> Result<AlbumInfo, Box<dyn std::error::Error>> {
+    let mut flac_files = Vec::new();
+    for entry in fs::read_dir(album_folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
+            flac_files.push(path);
+        }
+    }
+
+    if flac_files.is_empty() {
+        return Err("No FLAC files found in album folder".into());
+    }
+
+    let src = std::fs::File::open(&flac_files[0])?;
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+
+    let hint = Hint::new();
+    let format_opts: FormatOptions = Default::default();
+    let metadata_opts: MetadataOptions = Default::default();
+
+    let probed =
+        symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
+    let mut format = probed.format;
+    let metadata = format.metadata();
+
+    let mut album_artist = String::new();
+    let mut album_title = String::new();
+    let mut year = None;
+    let mut record_label = None;
+    let mut genres = String::new();
+    let mut musicbrainz_id = String::new();
+
+    if let Some(metadata) = metadata.current() {
+        for tag in metadata.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::AlbumArtist) => album_artist = tag.value.to_string(),
+                Some(StandardTagKey::Album) => album_title = tag.value.to_string(),
+                Some(StandardTagKey::Date) => year = tag.value.to_string().split('-').next().and_then(|y| y.parse().ok()),
+                Some(StandardTagKey::Label) => record_label = Some(tag.value.to_string()),
+                Some(StandardTagKey::Genre) => match &tag.value {
+                    symphonia::core::meta::Value::String(genre_str) => {
+                        let mapped_genres = map_genre_to_ops_tag(genre_str);
+                        if !mapped_genres.is_empty() {
+                            if !genres.is_empty() {
+                                genres.push_str(", ");
+                            }
+                            genres.push_str(&mapped_genres);
+                        }
+                    }
+                    _ => {}
+                },
+                Some(StandardTagKey::MusicBrainzAlbumId) => musicbrainz_id = tag.value.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    if musicbrainz_id.is_empty() {
+        return Err(
+            "No MusicBrainz ID found in metadata. Perhaps you need to process it with Picard"
+                .into(),
+        );
+    }
+
+    if album_artist.is_empty() || album_title.is_empty() || year.is_none() {
+        return Err("Missing essential metadata (album artist, album title, or year)".into());
+    }
+
+    // Handle multiple artists
+    let artists: Vec<String> = album_artist.split(" & ").map(|s| s.trim().to_string()).collect();
+
+    // Determine bitrate
+    let bitrate_string = if format.default_track().ok_or("No default track")?.codec_params.bits_per_sample.map_or(false, |b| b > 16) {
+        "24bit Lossless"
+    } else {
+        "Lossless"
+    };
+
+    // Set bitrate_int to 16 or 24
+    let bitrate_int = if bitrate_string == "24bit Lossless" { 24 } else { 16 };
+
+    // Determine sample rate
+    let sample_rate = format.default_track()
+        .ok_or("No default track")?
+        .codec_params
+        .sample_rate
+        .map(|s| {
+            let khz = s as f32 / 1000.0;
+            if (khz - khz.round()).abs() < 0.05 {
+                format!("{:.0}", khz)
+            } else {
+                format!("{:.1}", khz).trim_end_matches(".0").to_string()
+            }
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    // Ask for release type (Album, EP, Single, etc.)
+    let release_type_choices = vec![
+        "Album",
+        "Soundtrack",
+        "EP",
+        "Anthology",
+        "Compilation",
+        "Sampler",
+        "Single",
+    ];
+
+    let release_type = Select::new()
+        .with_prompt("Select release type")
+        .items(&release_type_choices)
+        .interact()?;
+
+    let release_type = match release_type {
+        0 => "1", // Album
+        1 => "3", // Soundtrack
+        2 => "5", // EP
+        3 => "6", // Anthology
+        4 => "7", // Compilation
+        5 => "8", // Sampler
+        6 => "9", // Single
+        _ => unreachable!(),
+    };
+
+    Ok(AlbumInfo {
+        artist: artists.join(", "),
+        album: album_title,
+        year: year.unwrap(),
+        record_label,
+        media: "WEB".to_string(),
+        format: "FLAC".to_string(),
+        bitrate: bitrate_string.to_string(),
+        bitrate_int,
+        sample_rate: sample_rate.to_string(),
+        genres: genres.trim().to_string(),
+        description: generate_album_description(artists, musicbrainz_id).await?,
+        release_type: release_type.to_string(),
+    })
+}
+
+async fn generate_album_description(
+    artists: Vec<String>,
+    musicbrainz_id: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let release: Release = match Release::fetch()
+        .with_url_relations()
+        .with_genres()
+        .with_recordings()
+        .with_artists()
+        .id(&musicbrainz_id)
+        .execute()
+        .await
+    {
+        Ok(release) => release,
+        Err(e) => {
+            eprintln!("Failed to fetch release from MusicBrainz: {}", e);
+            println!("Release probably needs to be added to MusicBrainz or processed with Picard.");
+            return Err(e.into());
+        }
+    };
+
+    let mut description = String::new();
+
+    // Title
+    description.push_str(&format!(
+        "[size=2][b]{} - {}[/b][/size]\n",
+        artists.join(" & "), release.title
+    ));
+
+    // Year
+    if let Some(date) = release.clone().date {
+        // Convert date to full month name, day, year
+        let date = date.format("%B %e, %Y").to_string();
+        description.push_str(&format!("{}\n\n", date));
+    }
+
+    // Tracklist
+    description.push_str("[size=2][b]Tracklist[/b][/size]\n");
+    let mut total_length = 0;
+    for (_, medium) in release.media.iter().enumerate() {
+        for (_, media) in medium.iter().enumerate() {
+            for (_, tracks) in media.tracks.iter().enumerate() {
+                for (l, track) in tracks.iter().enumerate() {
+                    let length = track.length.unwrap_or(0) / 1000; // Convert to seconds
+                    let minutes = length / 60;
+                    let seconds = length % 60;
+                    description.push_str(&format!(
+                        "[b]{}.[/b] {} [i]({:02}:{:02})[/i]\n",
+                        l + 1,
+                        track.title,
+                        minutes,
+                        seconds
+                    ));
+                    total_length += length;
+                }
+            }
+        }
+    }
+
+    // Total length
+    let total_minutes = total_length / 60;
+    let total_seconds = total_length % 60;
+    description.push_str(&format!(
+        "\n[b]Total length:[/b] {:02}:{:02}\n",
+        total_minutes, total_seconds
+    ));
+
+    // External links
+    description.push_str("\nMore information: ");
+    let mut links = vec![format!(
+        "[url=https://musicbrainz.org/release/{}]Musicbrainz[/url]",
+        musicbrainz_id
+    )];
+
+    if let Some(relations) = release.relations {
+        let mut seen_links = std::collections::HashSet::new();
+        
+        for relation in relations {
+            match relation.content {
+                RelationContent::Url(url) => {
+                    let link = match url.resource {
+                        s if s.contains("deezer.com") => Some(("Deezer", s)),
+                        s if s.contains("music.apple.com") => Some(("Apple Music", s)),
+                        s if s.contains("tidal.com") => Some(("Tidal", s)),
+                        s if s.contains("spotify.com") => Some(("Spotify", s)),
+                        s if s.contains("youtube.com") => Some(("YouTube", s)),
+                        s if s.contains("bandcamp.com") => Some(("Bandcamp", s)),
+                        s if s.contains("discogs.com") => Some(("Discogs", s)),
+                        _ => None,
+                    };
+    
+                    if let Some((name, url)) = link {
+                        // Check if we've already seen this link
+                        if !seen_links.contains(&name) {
+                            links.push(format!("[url={}]{}[/url]", url, name));
+                            seen_links.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    description.push_str(&links.join(" | "));
+
+    Ok(description)
+}
+
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+enum ImgurError {
+    #[error("Failed to upload image: {0}")]
+    UploadFailed(String),
+    #[error("Unexpected response format")]
+    UnexpectedResponse,
+}
+
+async fn upload_cover_to_imgur(
+    album_folder: &Path,
+    dry_run: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if dry_run {
+        return Ok("https://i.imgur.com/dry-run.jpeg".to_string());
+    }
+
+    let cover_path = album_folder.join("cover.jpg");
+    let img_data = tokio::fs::read(&cover_path).await?;
+    let img = ImageReader::new(Cursor::new(img_data))
+        .with_guessed_format()?
+        .decode()?;
+
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)?;
+
+    let client = reqwest::Client::new();
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(buf)
+                .file_name("cover.jpg")
+                .mime_str("image/jpeg")?,
+        )
+        .text("type", "image")
+        .text("title", "Album Cover")
+        .text("description", "Album cover");
+
+    let response = client
+        .post("https://api.imgur.com/3/image")
+        .header("Authorization", "Client-ID xxx") // Replace with your Imgur client ID
+        .multipart(form)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+
+    if let Some(true) = response.get("success").and_then(|s| s.as_bool()) {
+        if let Some(data) = response.get("data") {
+            if let Some(link) = data.get("link").and_then(|l| l.as_str()) {
+                println!("Uploaded cover image to Imgur: {}", link);
+                return Ok(link.to_string());
+            }
+        }
+    }
+
+    if let Some(error) = response
+        .get("data")
+        .and_then(|d| d.get("error"))
+        .and_then(|e| e.as_str())
+    {
+        Err(Box::new(ImgurError::UploadFailed(error.to_string())))
+    } else {
+        Err(Box::new(ImgurError::UnexpectedResponse))
+    }
+}
+
+fn check_imdl_installed() -> bool {
+    Command::new("imdl")
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
+async fn check_if_torrent_file_exists(album_folder: &Path, album_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let torrent_name = format!("{}.torrent", album_name);
+    // Pop one level up to check if the torrent file exists
+    let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
+
+    println!("Checking if torrent file exists: {:?}", torrent_path);
+
+    Ok(torrent_path.exists())
+}
+
+async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let torrent_name = format!("{}.torrent", album_name);
+    // Pop one level up
+    let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
+
+    let output = Command::new("imdl")
+        .arg("torrent")
+        .arg("verify")
+        .arg(torrent_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(format!("Failed to verify torrent: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
+
+    Ok(())
+}
+
+async fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: String) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let album_name = album_path.file_name().unwrap().to_str().unwrap();
+    let torrent_name = format!("{}.torrent", album_name);
+    let torrent_path = output_dir.join(&torrent_name);
+
+    let output = Command::new("imdl")
+        .arg("torrent")
+        .arg("create")
+        .arg("--source")
+        .arg("OPS") // Replace with the actual announce URL
+        .arg("--private")
+        .arg("--announce")
+        .arg(announce_url)
+        .arg("--output")
+        .arg(&torrent_path)
+        .arg(album_path)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(format!("Failed to create torrent: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
+
+    Ok(torrent_path)
+}
