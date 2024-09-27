@@ -52,7 +52,7 @@ struct Args {
 
     /// Imgur client ID
     #[arg(long)]
-    imgur_client_id: String,
+    imgbb_key: String,
 }
 
 #[tokio::main]
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        let image_url = match upload_cover_to_imgur(&album_folder, args.imgur_client_id.clone(), dry_run).await {
+        let image_url = match upload_cover_to_imgbb(&album_folder, args.imgbb_key.clone(), dry_run).await {
             Ok(url) => url,
             Err(e) => {
                 eprintln!(
@@ -610,13 +610,13 @@ enum ImgurError {
     UnexpectedResponse,
 }
 
-async fn upload_cover_to_imgur(
+async fn upload_cover_to_imgbb(
     album_folder: &Path,
-    imgur_client_id: String,
+    imgbb_api_key: String,
     dry_run: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     if dry_run {
-        return Ok("https://i.imgur.com/dry-run.jpeg".to_string());
+        return Ok("https://i.ibb.co/w04Prt6/c1f64245afb2.jpg".to_string());
     }
 
     let cover_path = album_folder.join("cover.jpg");
@@ -635,14 +635,10 @@ async fn upload_cover_to_imgur(
             reqwest::multipart::Part::bytes(buf)
                 .file_name("cover.jpg")
                 .mime_str("image/jpeg")?,
-        )
-        .text("type", "image")
-        .text("title", "Album Cover")
-        .text("description", "Album cover");
+        );
 
     let response = client
-        .post("https://api.imgur.com/3/image")
-        .header("Authorization", format!("Client-ID {}", imgur_client_id)) // Replace with your Imgur client ID
+        .post(&format!("https://api.imgbb.com/1/upload?key={}", imgbb_api_key))
         .multipart(form)
         .send()
         .await?
@@ -651,9 +647,9 @@ async fn upload_cover_to_imgur(
 
     if let Some(true) = response.get("success").and_then(|s| s.as_bool()) {
         if let Some(data) = response.get("data") {
-            if let Some(link) = data.get("link").and_then(|l| l.as_str()) {
-                println!("Uploaded cover image to Imgur: {}", link);
-                return Ok(link.to_string());
+            if let Some(url) = data.get("url").and_then(|u| u.as_str()) {
+                println!("Uploaded cover image to Imgbb: {}", url);
+                return Ok(url.to_string());
             }
         }
     }
@@ -704,34 +700,57 @@ async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<()
     Ok(())
 }
 
+use std::thread;
+
 async fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: String) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_path.file_name().unwrap().to_str().unwrap();
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);
 
-    let output = Command::new("imdl")
-        .arg("torrent")
-        .arg("create")
-        .arg("--source")
-        .arg("OPS") // Replace with the actual announce URL
-        .arg("--private")
-        .arg("--announce")
-        .arg(announce_url)
-        .arg("--output")
-        .arg(&torrent_path)
-        .arg(album_path)
-        .output()?;
+    for attempt in 1..=3 {
+        println!("Attempt {} to create torrent file", attempt);
 
-    if !output.status.success() {
-        return Err(format!("Failed to create torrent: {}", String::from_utf8_lossy(&output.stderr)).into());
+        // Check if the torrent file already exists
+        if torrent_path.exists() {
+            println!("Torrent file already exists. Removing it before creating a new one.");
+            fs::remove_file(&torrent_path)?;
+        }
+
+        let output = Command::new("imdl")
+            .arg("torrent")
+            .arg("create")
+            .arg("--source")
+            .arg("OPS")
+            .arg("--private")
+            .arg("--announce")
+            .arg(&announce_url)
+            .arg("--output")
+            .arg(&torrent_path)
+            .arg(album_path)
+            .output()?;
+
+        if output.status.success() {
+            println!("Successfully created torrent file on attempt {}", attempt);
+            return Ok(torrent_path);
+        } else {
+            let error_message = String::from_utf8_lossy(&output.stderr);
+            eprintln!("Failed to create torrent on attempt {}: {}", attempt, error_message);
+
+            if attempt < 3 {
+                println!("Retrying in 5 seconds...");
+                thread::sleep(Duration::from_secs(5));
+            }
+        }
     }
 
-    Ok(torrent_path)
+    Err("Failed to create torrent after 3 attempts".into())
 }
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
     let spectrograms_dir = album_folder.parent().unwrap().join(format!("{}-spectrograms", album_name));
+
+    let mut spectrograms_generated = false;
 
     if !spectrograms_dir.exists() {
         println!("Spectrograms directory not found. Generating spectrograms...");
@@ -773,14 +792,35 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
         }
 
         println!("Spectrograms generated in {:?}", spectrograms_dir);
+        spectrograms_generated = true;
+    } else {
+        println!("Spectrograms directory found: {:?}", spectrograms_dir);
+    }
+
+    loop {
+        if spectrograms_generated {
+            println!("New spectrograms have been generated.");
+        }
         println!("Please check the spectrograms before proceeding with the upload.");
-        println!("Press Enter to continue or Ctrl+C to exit.");
+        println!("Press Enter to confirm you've checked the spectrograms and continue, or 's' to skip this album.");
+
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
 
-        Ok(())
-    } else {
-        println!("Spectrograms directory found: {:?}", spectrograms_dir);
-        Ok(())
+        match input.trim() {
+            "" => {
+                println!("Confirmed. Proceeding with the upload.");
+                break;
+            }
+            "s" | "S" => {
+                println!("Skipping this album.");
+                return Err("Album skipped by user".into());
+            }
+            _ => {
+                println!("Invalid input. Please try again.");
+            }
+        }
     }
+
+    Ok(())
 }
