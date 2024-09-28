@@ -11,7 +11,7 @@ pub struct AlbumInfo {
     pub media: String,
     pub format: String,
     pub bitrate: String,
-    pub bitrate_int: i32,
+    pub bit_depth: i32,
     pub sample_rate: String,
     pub genres: String,
     pub description: String,

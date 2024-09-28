@@ -95,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Extract album info from FLAC
-        let album_info = match extract_album_info(&album_folder).await {
+        let mut album_info = match extract_album_info(&album_folder).await {
             Ok(info) => info,
             Err(e) => {
                 eprintln!("Error extracting album info: {}. Skipping this album.", e);
@@ -117,13 +117,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Transcode if requested
         if args.transcode_320 {
             match transcode_album(&album_folder, "320").await {
-                Ok(folder) => versions_to_process.push(("MP3 320", folder)),
+                Ok(folder) => versions_to_process.push(("320", folder)),
                 Err(e) => eprintln!("Error transcoding to 320: {}. Skipping this version.", e),
             }
         }
         if args.transcode_v0 {
             match transcode_album(&album_folder, "V0").await {
-                Ok(folder) => versions_to_process.push(("MP3 V0", folder)),
+                Ok(folder) => versions_to_process.push(("V0", folder)),
                 Err(e) => eprintln!("Error transcoding to V0: {}. Skipping this version.", e),
             }
         }
@@ -134,12 +134,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
+            if version.contains("320") {
+                album_info.format = "MP3".to_string();
+                album_info.bitrate = "320".to_string();
+            } else if version.contains("V0") {
+                album_info.format = "MP3".to_string();
+                album_info.bitrate = "V0 (VBR)".to_string();
+            }
+
             println!("Processing {} version", version);
 
             // Rename album folder
             let new_folder_name = format!(
-                "{} - {} ({}) {{Web}} [{}]",
-                album_info.artist, album_info.album, album_info.year, version
+                "{} - {} ({}) {{Web}} [{} {}-{}]",
+                album_info.artist, album_info.album, album_info.year, version, album_info.bit_depth, album_info.sample_rate
             );
             let new_folder_path = folder.parent().unwrap().join(&new_folder_name);
             if let Err(e) = fs::rename(&folder, &new_folder_path) {
@@ -461,7 +469,7 @@ async fn extract_album_info(album_folder: &Path) -> Result<AlbumInfo, Box<dyn st
         media: "WEB".to_string(),
         format: "FLAC".to_string(),
         bitrate: bitrate_string.to_string(),
-        bitrate_int,
+        bit_depth: bitrate_int,
         sample_rate: sample_rate.to_string(),
         genres: genres.trim().to_string(),
         description: generate_album_description(artists, musicbrainz_id).await?,
@@ -805,7 +813,6 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
 
 async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap().replace("FLAC", format);
-    // Replace FLAC with the format in the album name
     let output_folder = album_folder.parent().unwrap().join(format!("{}", album_name));
 
     if output_folder.exists() {
@@ -828,22 +835,38 @@ async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, B
                 _ => return Err("Invalid format specified".into()),
             };
 
-            let status = Command::new("ffmpeg")
-                .arg("-i")
-                .arg(&path)
-                .arg("-codec:a")
-                .arg("libmp3lame")
-                .args(&ffmpeg_args)
-                .arg("-map_metadata")
-                .arg("0")
-                .arg("-id3v2_version")
-                .arg("3")
-                .arg("-y")  // Overwrite output files without asking
-                .arg(&output_file)
-                .status()?;
+            let mut attempts = 0;
+            let max_attempts = 3;
 
-            if !status.success() {
-                return Err(format!("Failed to transcode {:?}", path).into());
+            while attempts < max_attempts {
+                attempts += 1;
+
+                let status = Command::new("ffmpeg")
+                    .arg("-loglevel")
+                    .arg("quiet")
+                    .arg("-i")
+                    .arg(&path)
+                    .arg("-codec:a")
+                    .arg("libmp3lame")
+                    .args(&ffmpeg_args)
+                    .arg("-map_metadata")
+                    .arg("0")
+                    .arg("-id3v2_version")
+                    .arg("3")
+                    .arg("-y")  // Overwrite output files without asking
+                    .arg(&output_file)
+                    .status()?;
+
+                if status.success() {
+                    break;
+                } else {
+                    if attempts == max_attempts {
+                        return Err(format!("Failed to transcode {:?} after {} attempts", path, max_attempts).into());
+                    } else {
+                        println!("Transcoding attempt {} failed for {:?}. Retrying...", attempts, path);
+                        thread::sleep(Duration::from_secs(2));  // Wait 2 seconds before retrying
+                    }
+                }
             }
         } else if path.is_file() {
             // Copy non-FLAC files (e.g., cover art, info files) to the new folder
