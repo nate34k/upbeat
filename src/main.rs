@@ -53,178 +53,156 @@ struct Args {
     /// Imgur client ID
     #[arg(long)]
     imgbb_key: String,
+
+    /// Transcode to 320 kbps MP3
+    #[arg(long, default_value_t = false)]
+    transcode_320: bool,
+
+    /// Transcode to V0 MP3
+    #[arg(long, default_value_t = false)]
+    transcode_v0: bool,
+
+    /// Skip FLAC upload
+    #[arg(long, default_value_t = false)]
+    skip_flac: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    let dir = &args.directory;
-    let api_token = &args.ops_key;
-    let dry_run = args.dry_run;
-    let destination = &args.destination;
-    let announce_url = args.announce_url;
-
     if !check_imdl_installed() {
         return Err("imdl is not installed. Please install it and try again.".into());
     }
 
-    let api = OpsAPI::new(api_token, "https://orpheus.network");
-
-    let album_folders = scan_directory(dir)?;
+    let api = OpsAPI::new(&args.ops_key, "https://orpheus.network");
+    let album_folders = scan_directory(&args.directory)?;
 
     for album_folder in album_folders {
         println!("{}", "-".repeat(80));
         println!("Processing album: {:?}", album_folder);
 
         // Check for spectrograms and generate if needed
-        match check_and_generate_spectrograms(&album_folder) {
-            Ok(_) => println!("Spectrograms check passed."),
-            Err(e) => {
-                eprintln!("Error with spectrograms: {}. Skipping this album.", e);
-                continue;
-            }
+        if let Err(e) = check_and_generate_spectrograms(&album_folder) {
+            eprintln!("Error with spectrograms: {}. Skipping this album.", e);
+            continue;
         }
 
         // Check folder structure
-        match check_folder_structure(&album_folder) {
-            Ok(_) => println!("Folder structure is correct."),
-            Err(e) => {
-                eprintln!("Error in folder structure: {}. Skipping this album.", e);
-                continue;
-            }
+        if let Err(e) = check_folder_structure(&album_folder) {
+            eprintln!("Error in folder structure: {}. Skipping this album.", e);
+            continue;
         }
 
+        // Extract album info from FLAC
         let album_info = match extract_album_info(&album_folder).await {
             Ok(info) => info,
             Err(e) => {
-                eprintln!(
-                    "Error extracting album info for {:?}: {}.",
-                    album_folder, e
-                );
-                println!("Skipping this album.");
+                eprintln!("Error extracting album info: {}. Skipping this album.", e);
                 continue;
             }
         };
 
-        let image_url = match upload_cover_to_imgbb(&album_folder, args.imgbb_key.clone(), dry_run).await {
+        // Upload cover image once for all versions
+        let image_url = match upload_cover_to_imgbb(&album_folder, args.imgbb_key.clone(), args.dry_run).await {
             Ok(url) => url,
             Err(e) => {
-                eprintln!(
-                    "Error uploading cover image for {:?}: {}.",
-                    album_folder, e
-                );
-                println!("Skipping this album.");
+                eprintln!("Error uploading cover image: {}. Skipping this album.", e);
                 continue;
             }
         };
 
-        // Modify the album naming format to Artist - Album (Year) {Web} [Bitrate Khz]
-        let new_album_folder_name = format!(
-            "{} - {} ({}) {{Web}} [FLAC {} {}]",
-            album_info.artist,
-            album_info.album,
-            album_info.year,
-            album_info.bitrate_int,
-            album_info.sample_rate
-        );
+        let mut versions_to_process = vec![("FLAC", album_folder.clone())];
 
-        match fs::rename(&album_folder, dir.join(&new_album_folder_name)) {
-            Ok(_) => println!("Renamed album folder to: {:?}", new_album_folder_name),
-            Err(e) => {
-                eprintln!("Error renaming album folder: {}", e);
-                println!("Skipping this album.");
-                continue;
+        // Transcode if requested
+        if args.transcode_320 {
+            match transcode_album(&album_folder, "320").await {
+                Ok(folder) => versions_to_process.push(("MP3 320", folder)),
+                Err(e) => eprintln!("Error transcoding to 320: {}. Skipping this version.", e),
+            }
+        }
+        if args.transcode_v0 {
+            match transcode_album(&album_folder, "V0").await {
+                Ok(folder) => versions_to_process.push(("MP3 V0", folder)),
+                Err(e) => eprintln!("Error transcoding to V0: {}. Skipping this version.", e),
             }
         }
 
-        let album_folder = dir.join(&new_album_folder_name);
-
-        let torrent_file: PathBuf;
-
-        // Check if the torrent file already exists
-        if check_if_torrent_file_exists(&album_folder, &new_album_folder_name).await? {
-            // Verify the torrent file
-            match verify_torrent_file(&album_folder, &new_album_folder_name).await {
-                Ok(_) => {
-                    println!("Verified existing torrent file.");
-                    torrent_file = album_folder.parent().unwrap().join(format!("{}.torrent", new_album_folder_name));
-                    println!("Using existing torrent file: {:?}", torrent_file);
-                },
-                Err(e) => {
-                    eprintln!("Error verifying existing torrent file: {}", e);
-                    println!("Skipping this album.");
-                    continue;
-                }
+        for (version, folder) in versions_to_process {
+            if version == "FLAC" && args.skip_flac {
+                println!("Skipping FLAC upload as requested.");
+                continue;
             }
-        } else {
-            // Create torrent file
-            torrent_file = match create_torrent(&album_folder, dir, announce_url.clone()).await {
-                Ok(path) => {
-                    println!("Created torrent file: {:?}", path);
-                    path
-                },
+
+            println!("Processing {} version", version);
+
+            // Rename album folder
+            let new_folder_name = format!(
+                "{} - {} ({}) {{Web}} [{}]",
+                album_info.artist, album_info.album, album_info.year, version
+            );
+            let new_folder_path = folder.parent().unwrap().join(&new_folder_name);
+            if let Err(e) = fs::rename(&folder, &new_folder_path) {
+                eprintln!("Error renaming album folder: {}. Skipping this version.", e);
+                continue;
+            }
+
+            // Create or verify torrent file
+            let torrent_file = match create_or_verify_torrent(&new_folder_path, &args.directory, &args.announce_url).await {
+                Ok(file) => file,
                 Err(e) => {
-                    eprintln!(
-                        "Error creating torrent file for {:?}: {}.",
-                        album_folder, e
-                    );
-                    println!("Skipping this album.");
+                    eprintln!("Error with torrent file: {}. Skipping this version.", e);
                     continue;
                 }
             };
-        }
 
-
-        match api
-            .upload_torrent(&torrent_file, album_info, image_url, dry_run)
-            .await
-        {
-            Ok(_) => {
-                println!("Successfully processed album: {:?}", album_folder);
-                
-                if !dry_run {
-                    let dest_album_path = destination.join(album_folder.file_name().unwrap());
-                    if !dest_album_path.exists() {
-                        match move_file_with_retry(&album_folder, &dest_album_path, 5, Duration::from_secs(1)).await {
-                            Ok(_) => println!("Moved album to destination: {:?}", dest_album_path),
-                            Err(e) => {
-                                eprintln!("Error moving album to destination: {}", e);
-                                continue;
-                            }
-                        }
-                    } else {
-                        println!("Album already exists in destination. Skipping move.");
-                    }
-                
-                    // Move the torrent file to be next to the album folder, not inside it
-                    let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
-                    match move_file_with_retry(&torrent_file, &dest_torrent_path, 5, Duration::from_secs(1)).await {
-                        Ok(_) => println!("Moved torrent to destination: {:?}", dest_torrent_path),
-                        Err(e) => {
-                            eprintln!("Error moving torrent to destination after retries: {}", e);
-                            // If we can't move the torrent, we should try to move the album folder back
-                            if let Err(move_back_err) = fs::rename(&dest_album_path, &album_folder) {
-                                eprintln!("Failed to move album folder back after torrent move failure: {}", move_back_err);
-                            }
-                            continue;
-                        }
-                    }
-                } else {
-                    println!("Dry run: Would move album to {:?}", destination.join(album_folder.file_name().unwrap()));
-                    println!("Dry run: Would move torrent to {:?}", destination.join(torrent_file.file_name().unwrap()));
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "Error uploading torrent for {:?}: {}.",
-                    album_folder, e
-                );
-                println!("Skipping this album.");
+            // Upload torrent
+            if let Err(e) = api.upload_torrent(&torrent_file, album_info.clone(), image_url.clone(), args.dry_run).await {
+                eprintln!("Error uploading torrent: {}. Skipping this version.", e);
                 continue;
+            }
+
+            println!("Successfully processed {} version", version);
+
+            // Move files if not a dry run
+            if !args.dry_run {
+                if let Err(e) = move_processed_files(&new_folder_path, &torrent_file, &args.destination).await {
+                    eprintln!("Error moving processed files: {}", e);
+                }
+            } else {
+                println!("Dry run: Would move files to destination");
             }
         }
     }
+
+    Ok(())
+}
+
+async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, announce_url: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let album_name = album_folder.file_name().unwrap().to_str().unwrap();
+    let torrent_name = format!("{}.torrent", album_name);
+    let torrent_path = output_dir.join(&torrent_name);
+
+    if torrent_path.exists() {
+        verify_torrent_file(album_folder, album_name).await?;
+        println!("Verified existing torrent file.");
+    } else {
+        create_torrent(album_folder, output_dir, announce_url.to_string()).await?;
+        println!("Created new torrent file.");
+    }
+
+    Ok(torrent_path)
+}
+
+async fn move_processed_files(album_folder: &Path, torrent_file: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let dest_album_path = destination.join(album_folder.file_name().unwrap());
+    let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
+
+    move_file_with_retry(album_folder, &dest_album_path, 5, Duration::from_secs(1)).await?;
+    move_file_with_retry(torrent_file, &dest_torrent_path, 5, Duration::from_secs(1)).await?;
+
+    println!("Moved album to: {:?}", dest_album_path);
+    println!("Moved torrent to: {:?}", dest_torrent_path);
 
     Ok(())
 }
@@ -352,20 +330,20 @@ fn scan_directory(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>
 }
 
 async fn extract_album_info(album_folder: &Path) -> Result<AlbumInfo, Box<dyn std::error::Error>> {
-    let mut flac_files = Vec::new();
+    let mut audio_files = Vec::new();
     for entry in fs::read_dir(album_folder)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
-            flac_files.push(path);
+        if path.is_file() && (path.extension().map_or(false, |ext| ext == "flac" || ext == "mp3")) {
+            audio_files.push(path);
         }
     }
 
-    if flac_files.is_empty() {
-        return Err("No FLAC files found in album folder".into());
+    if audio_files.is_empty() {
+        return Err("No FLAC or MP3 files found in album folder".into());
     }
 
-    let src = std::fs::File::open(&flac_files[0])?;
+    let src = std::fs::File::open(&audio_files[0])?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
 
     let hint = Hint::new();
@@ -823,4 +801,57 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
     }
 
     Ok(())
+}
+
+async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let album_name = album_folder.file_name().unwrap().to_str().unwrap().replace("FLAC", format);
+    // Replace FLAC with the format in the album name
+    let output_folder = album_folder.parent().unwrap().join(format!("{}", album_name));
+
+    if output_folder.exists() {
+        println!("Transcoded {} folder already exists. Skipping transcoding.", format);
+        return Ok(output_folder);
+    }
+
+    fs::create_dir(&output_folder)?;
+
+    for entry in fs::read_dir(album_folder)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
+            let output_file = output_folder.join(path.file_name().unwrap()).with_extension("mp3");
+
+            let ffmpeg_args = match format {
+                "320" => vec!["-b:a", "320k"],
+                "V0" => vec!["-q:a", "0"],
+                _ => return Err("Invalid format specified".into()),
+            };
+
+            let status = Command::new("ffmpeg")
+                .arg("-i")
+                .arg(&path)
+                .arg("-codec:a")
+                .arg("libmp3lame")
+                .args(&ffmpeg_args)
+                .arg("-map_metadata")
+                .arg("0")
+                .arg("-id3v2_version")
+                .arg("3")
+                .arg("-y")  // Overwrite output files without asking
+                .arg(&output_file)
+                .status()?;
+
+            if !status.success() {
+                return Err(format!("Failed to transcode {:?}", path).into());
+            }
+        } else if path.is_file() {
+            // Copy non-FLAC files (e.g., cover art, info files) to the new folder
+            let dest_path = output_folder.join(path.file_name().unwrap());
+            fs::copy(&path, &dest_path)?;
+        }
+    }
+
+    println!("Transcoding to {} completed in {:?}", format, output_folder);
+    Ok(output_folder)
 }

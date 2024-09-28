@@ -2,6 +2,7 @@ use reqwest;
 use std::path::Path;
 use tokio;
 
+#[derive(Clone, Debug)]
 pub struct AlbumInfo {
     pub artist: String,
     pub album: String,
