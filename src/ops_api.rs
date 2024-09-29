@@ -1,22 +1,7 @@
 use reqwest;
 use std::path::Path;
 use tokio;
-
-#[derive(Clone, Debug)]
-pub struct AlbumInfo {
-    pub artist: String,
-    pub album: String,
-    pub year: i32,
-    pub record_label: Option<String>,
-    pub media: String,
-    pub format: String,
-    pub bitrate: String,
-    pub bit_depth: i32,
-    pub sample_rate: String,
-    pub genres: String,
-    pub description: String,
-    pub release_type: String,
-}
+use crate::album::info::AlbumInfo;
 
 pub struct OpsAPI {
     client: reqwest::Client,
@@ -59,7 +44,7 @@ impl OpsAPI {
         let mut form_data = vec![
             ("file_input", format!("(binary data: {})", file_name)),
             ("type", "0".to_string()),        // Music
-            ("releasetype", "9".to_string()), // Single (change as needed)
+            ("releasetype", album_info.release_type),
             ("title", album_info.album.clone()),
             ("year", album_info.year.to_string()),
             ("media", album_info.media.clone()),
@@ -123,37 +108,6 @@ impl OpsAPI {
                 println!("Failed to upload torrent: {}", error_text);
                 Err(error_text.into())
             }
-        }
-    }
-
-    pub async fn download_torrent(
-        &self,
-        torrent_id: i64,
-        destination: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let url = format!(
-            "{}/ajax.php?action=download&id={}",
-            self.base_url, torrent_id
-        );
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("token {}", self.api_token))
-            .send()
-            .await?;
-
-        if response.status().is_success() {
-            let content = response.bytes().await?;
-            let file_name = format!("{}.torrent", torrent_id);
-            let file_path = destination.join(file_name);
-            tokio::fs::write(&file_path, content).await?;
-            println!("Torrent file downloaded successfully to {:?}", file_path);
-            Ok(())
-        } else {
-            let error_text = response.text().await?;
-            println!("Failed to download torrent: {}", error_text);
-            Err(error_text.into())
         }
     }
 }

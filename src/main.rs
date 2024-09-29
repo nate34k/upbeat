@@ -2,7 +2,6 @@ use clap::Parser;
 use image::ImageFormat;
 use image::ImageReader;
 use musicbrainz_rs::entity::relations::RelationContent;
-use musicbrainz_rs::entity::release;
 use musicbrainz_rs::entity::release::Release;
 use musicbrainz_rs::prelude::*;
 use reqwest;
@@ -19,12 +18,16 @@ use symphonia::core::meta::StandardTagKey;
 use symphonia::core::probe::Hint;
 use tokio;
 use dialoguer::Select;
+use crate::album::info::AlbumInfo;
+use crate::torrent::create_or_verify_torrent;
 
 mod genre_mapping;
 mod ops_api;
+mod album;
+mod torrent;
 
 use genre_mapping::map_genre_to_ops_tag;
-use ops_api::{AlbumInfo, OpsAPI};
+use ops_api::OpsAPI;
 
 /// Uploads to Ops
 #[derive(Parser, Debug)]
@@ -213,22 +216,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, announce_url: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let album_name = album_folder.file_name().unwrap().to_str().unwrap();
-    let torrent_name = format!("{}.torrent", album_name);
-    let torrent_path = output_dir.join(&torrent_name);
-
-    if torrent_path.exists() {
-        verify_torrent_file(album_folder, album_name).await?;
-        println!("Verified existing torrent file.");
-    } else {
-        create_torrent(album_folder, output_dir, announce_url.to_string()).await?;
-        println!("Created new torrent file.");
-    }
-
-    Ok(torrent_path)
 }
 
 async fn move_processed_files(album_folder: &Path, torrent_file: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -618,7 +605,7 @@ async fn generate_album_description(
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-enum ImgurError {
+enum ImgbbError {
     #[error("Failed to upload image: {0}")]
     UploadFailed(String),
     #[error("Unexpected response format")]
@@ -674,9 +661,9 @@ async fn upload_cover_to_imgbb(
         .and_then(|d| d.get("error"))
         .and_then(|e| e.as_str())
     {
-        Err(Box::new(ImgurError::UploadFailed(error.to_string())))
+        Err(Box::new(ImgbbError::UploadFailed(error.to_string())))
     } else {
-        Err(Box::new(ImgurError::UnexpectedResponse))
+        Err(Box::new(ImgbbError::UnexpectedResponse))
     }
 }
 
@@ -687,79 +674,7 @@ fn check_imdl_installed() -> bool {
         .is_ok()
 }
 
-async fn check_if_torrent_file_exists(album_folder: &Path, album_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
-    let torrent_name = format!("{}.torrent", album_name);
-    // Pop one level up to check if the torrent file exists
-    let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
-
-    println!("Checking if torrent file exists: {:?}", torrent_path);
-
-    Ok(torrent_path.exists())
-}
-
-async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let torrent_name = format!("{}.torrent", album_name);
-    // Pop one level up
-    let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
-
-    let output = Command::new("imdl")
-        .arg("torrent")
-        .arg("verify")
-        .arg(torrent_path)
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!("Failed to verify torrent: {}", String::from_utf8_lossy(&output.stderr)).into());
-    }
-
-    Ok(())
-}
-
 use std::thread;
-
-async fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: String) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let album_name = album_path.file_name().unwrap().to_str().unwrap();
-    let torrent_name = format!("{}.torrent", album_name);
-    let torrent_path = output_dir.join(&torrent_name);
-
-    for attempt in 1..=3 {
-        println!("Attempt {} to create torrent file", attempt);
-
-        // Check if the torrent file already exists
-        if torrent_path.exists() {
-            println!("Torrent file already exists. Removing it before creating a new one.");
-            fs::remove_file(&torrent_path)?;
-        }
-
-        let output = Command::new("imdl")
-            .arg("torrent")
-            .arg("create")
-            .arg("--source")
-            .arg("OPS")
-            .arg("--private")
-            .arg("--announce")
-            .arg(&announce_url)
-            .arg("--output")
-            .arg(&torrent_path)
-            .arg(album_path)
-            .output()?;
-
-        if output.status.success() {
-            println!("Successfully created torrent file on attempt {}", attempt);
-            return Ok(torrent_path);
-        } else {
-            let error_message = String::from_utf8_lossy(&output.stderr);
-            eprintln!("Failed to create torrent on attempt {}: {}", attempt, error_message);
-
-            if attempt < 3 {
-                println!("Retrying in 5 seconds...");
-                thread::sleep(Duration::from_secs(5));
-            }
-        }
-    }
-
-    Err("Failed to create torrent after 3 attempts".into())
-}
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
