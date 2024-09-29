@@ -61,10 +61,6 @@ struct Args {
     /// Transcode to V0 MP3
     #[arg(long, default_value_t = false)]
     transcode_v0: bool,
-
-    /// Skip FLAC upload
-    #[arg(long, default_value_t = false)]
-    skip_flac: bool,
 }
 
 #[tokio::main]
@@ -112,7 +108,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        let mut versions_to_process = vec![("FLAC", album_folder.clone())];
+        let mut versions_to_process = vec![];
+        // Find the first FLAC file in the album folder
+        let first_flac_file = fs::read_dir(album_folder.clone())?
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry.path().extension()
+                    .map_or(false, |ext| ext.to_str().unwrap_or("") == "flac")
+            })
+            .ok_or("No FLAC files found in the album folder")?;
+        let flac_bit_depth = get_flac_bit_depth(&first_flac_file.path())?;
+
+        if flac_bit_depth == 24 {
+            versions_to_process.push(("FLAC24", album_folder.clone()));
+
+            // Transcode to 16-bit FLAC
+            let flac16_folder = transcode_album(&album_folder, "FLAC").await?;
+
+            versions_to_process.push(("FLAC", flac16_folder));
+        } else {
+            versions_to_process.push(("FLAC", album_folder.clone()));
+        }
 
         // Transcode if requested
         if args.transcode_320 {
@@ -129,17 +145,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         for (version, folder) in versions_to_process {
-            if version == "FLAC" && args.skip_flac {
-                println!("Skipping FLAC upload as requested.");
-                continue;
-            }
+            match version {
+                "FLAC24" => {
+                    album_info.format = "FLAC".to_string();
+                    album_info.bit_depth = 24;
+                    album_info.bitrate = "24bit Lossless".to_string();
 
-            if version.contains("320") {
-                album_info.format = "MP3".to_string();
-                album_info.bitrate = "320".to_string();
-            } else if version.contains("V0") {
-                album_info.format = "MP3".to_string();
-                album_info.bitrate = "V0 (VBR)".to_string();
+                }
+                "FLAC" => {
+                    album_info.format = "FLAC".to_string();
+                    album_info.bit_depth = 16;
+                    album_info.bitrate = "Lossless".to_string();
+                }
+                "320" => {
+                    album_info.format = "MP3".to_string();
+                    album_info.bit_depth = 16;
+                    album_info.bitrate = "320".to_string();
+
+                }
+                "V0" => {
+                    album_info.format = "MP3".to_string();
+                    album_info.bit_depth = 16;
+                    album_info.bitrate = "V0 (VBR)".to_string();
+                }
+                _ => {}
             }
 
             println!("Processing {} version", version);
@@ -148,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let new_folder_name = format!(
                 "{} - {} ({}) {{Web}} [{} {}-{}]",
                 album_info.artist, album_info.album, album_info.year, version, album_info.bit_depth, album_info.sample_rate
-            );
+            ).replace("FLAC24", "FLAC");
             let new_folder_path = folder.parent().unwrap().join(&new_folder_name);
             if let Err(e) = fs::rename(&folder, &new_folder_path) {
                 eprintln!("Error renaming album folder: {}. Skipping this version.", e);
@@ -812,59 +841,94 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
 }
 
 async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let album_name = album_folder.file_name().unwrap().to_str().unwrap().replace("FLAC", format);
-    let output_folder = album_folder.parent().unwrap().join(format!("{}", album_name));
+    let album_name = album_folder.file_name().unwrap().to_str().unwrap();
+    let output_folder = album_folder.parent().unwrap().join(format!("{} - {}", album_name, format));
 
     if output_folder.exists() {
-        println!("Transcoded {} folder already exists. Skipping transcoding.", format);
+        println!("Transcoded {} folder already exists: {:?}", format, output_folder);
         return Ok(output_folder);
     }
 
+    println!("Creating transcoded {} folder: {:?}", format, output_folder);
     fs::create_dir(&output_folder)?;
+
+    let mut flac_16bit_folder = None;
 
     for entry in fs::read_dir(album_folder)? {
         let entry = entry?;
         let path = entry.path();
 
         if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
-            let output_file = output_folder.join(path.file_name().unwrap()).with_extension("mp3");
+            let bit_depth = get_flac_bit_depth(&path)?;
 
-            let ffmpeg_args = match format {
-                "320" => vec!["-b:a", "320k"],
-                "V0" => vec!["-q:a", "0"],
-                _ => return Err("Invalid format specified".into()),
-            };
-
-            let mut attempts = 0;
-            let max_attempts = 3;
-
-            while attempts < max_attempts {
-                attempts += 1;
-
-                let status = Command::new("ffmpeg")
-                    .arg("-loglevel")
-                    .arg("quiet")
-                    .arg("-i")
+            if bit_depth == 24 && format == "FLAC" {
+                // Create 16-bit FLAC
+                let output_file = output_folder.join(path.file_name().unwrap());
+                let status = Command::new("sox")
                     .arg(&path)
-                    .arg("-codec:a")
-                    .arg("libmp3lame")
-                    .args(&ffmpeg_args)
-                    .arg("-map_metadata")
-                    .arg("0")
-                    .arg("-id3v2_version")
-                    .arg("3")
-                    .arg("-y")  // Overwrite output files without asking
+                    .arg("-G")
+                    .arg("-b")
+                    .arg("16")
                     .arg(&output_file)
+                    .arg("rate")
+                    .arg("-v")
+                    .arg("-L")
+                    .arg("44100")
+                    .arg("dither")
                     .status()?;
 
-                if status.success() {
-                    break;
+                if !status.success() {
+                    return Err(format!("Failed to convert 24-bit FLAC to 16-bit: {:?}", path).into());
+                }
+
+                flac_16bit_folder = Some(output_folder.clone());
+            } else if format != "FLAC" {
+                // For MP3 transcoding, use 16-bit FLAC as source if available
+                let source_file = if let Some(ref flac_16bit) = flac_16bit_folder {
+                    flac_16bit.join(path.file_name().unwrap())
                 } else {
-                    if attempts == max_attempts {
-                        return Err(format!("Failed to transcode {:?} after {} attempts", path, max_attempts).into());
+                    path.clone()
+                };
+
+                let output_file = output_folder.join(path.file_name().unwrap()).with_extension("mp3");
+
+                let ffmpeg_args = match format {
+                    "320" => vec!["-b:a", "320k"],
+                    "V0" => vec!["-q:a", "0"],
+                    _ => return Err("Invalid format specified".into()),
+                };
+
+                let mut attempts = 0;
+                let max_attempts = 3;
+
+                while attempts < max_attempts {
+                    attempts += 1;
+
+                    let status = Command::new("ffmpeg")
+                        .arg("-loglevel")
+                        .arg("quiet")
+                        .arg("-i")
+                        .arg(&source_file)
+                        .arg("-codec:a")
+                        .arg("libmp3lame")
+                        .args(&ffmpeg_args)
+                        .arg("-map_metadata")
+                        .arg("0")
+                        .arg("-id3v2_version")
+                        .arg("3")
+                        .arg("-y")
+                        .arg(&output_file)
+                        .status()?;
+
+                    if status.success() {
+                        break;
                     } else {
-                        println!("Transcoding attempt {} failed for {:?}. Retrying...", attempts, path);
-                        thread::sleep(Duration::from_secs(2));  // Wait 2 seconds before retrying
+                        if attempts == max_attempts {
+                            return Err(format!("Failed to transcode {:?} after {} attempts", path, max_attempts).into());
+                        } else {
+                            println!("Transcoding attempt {} failed for {:?}. Retrying...", attempts, path);
+                            thread::sleep(Duration::from_secs(2));
+                        }
                     }
                 }
             }
@@ -877,4 +941,26 @@ async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, B
 
     println!("Transcoding to {} completed in {:?}", format, output_folder);
     Ok(output_folder)
+}
+
+fn get_flac_bit_depth(file_path: &Path) -> Result<u32, Box<dyn std::error::Error>> {
+    let src = std::fs::File::open(file_path)?;
+    let mss = MediaSourceStream::new(Box::new(src), Default::default());
+
+    let hint = Hint::new();
+    let format_opts: FormatOptions = Default::default();
+    let metadata_opts: MetadataOptions = Default::default();
+
+    let probed = symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
+    let format = probed.format;
+
+    if let Some(track) = format.tracks().get(0) {
+        if let Some(bits_per_sample) = track.codec_params.bits_per_sample {
+            Ok(bits_per_sample)
+        } else {
+            Err("Could not determine bit depth".into())
+        }
+    } else {
+        Err("No audio track found".into())
+    }
 }
