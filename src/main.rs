@@ -25,6 +25,7 @@ mod genre_mapping;
 mod ops_api;
 mod album;
 mod torrent;
+mod util;
 
 use genre_mapping::map_genre_to_ops_tag;
 use ops_api::OpsAPI;
@@ -70,9 +71,8 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    if !check_imdl_installed() {
-        return Err("imdl is not installed. Please install it and try again.".into());
-    }
+    // Check if tools are installed
+    util::check_tools_installed().await?;
 
     let api = OpsAPI::new(&args.ops_key, "https://orpheus.network");
     let album_folders = scan_directory(&args.directory)?;
@@ -665,13 +665,6 @@ async fn upload_cover_to_imgbb(
     } else {
         Err(Box::new(ImgbbError::UnexpectedResponse))
     }
-}
-
-fn check_imdl_installed() -> bool {
-    Command::new("imdl")
-        .arg("--version")
-        .output()
-        .is_ok()
 }
 
 use std::thread;
