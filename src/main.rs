@@ -1,39 +1,26 @@
-use clap::Parser;
-use image::ImageFormat;
-use image::ImageReader;
-use musicbrainz_rs::entity::relations::RelationContent;
-use musicbrainz_rs::entity::release::Release;
-use musicbrainz_rs::prelude::*;
-use reqwest;
-use serde_json::Value;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::meta::StandardTagKey;
-use symphonia::core::probe::Hint;
+use album::Albums;
 use tokio;
-use dialoguer::Select;
-use crate::album::info::AlbumInfo;
+use crate::album::Album;
 use crate::torrent::create_or_verify_torrent;
 use crate::config::AppConfig;
-use crate::audio::transcode::get_flac_bit_depth;
-use crate::audio::transcode::transcode_album;
+use crate::audio::transcode::*;
+use crate::api::ops::*;
+use crate::api::imgbb::*;
+use crate::album::*;
 
 mod genre_mapping;
-mod ops_api;
 mod album;
 mod torrent;
 mod util;
 mod config;
 mod audio;
+mod file;
+mod api;
 
-use genre_mapping::map_genre_to_ops_tag;
-use ops_api::OpsAPI;
 
 // TODO: Add clap arg for forcing a dry run
 
@@ -44,27 +31,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if tools are installed
     util::check_tools_installed().await?;
 
-    let api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
-    let album_folders = scan_directory(&config.directory)?;
+    let ops_api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
+    let imgbb_api = ImgbbAPI::new(&config.imgbb_key);
 
-    for album_folder in album_folders {
+    let mut albums: Albums = Albums::new();
+    albums.scan_directory(&config.directory).await?;
+
+    for album in albums.albums {
         println!("{}", "-".repeat(80));
-        println!("Processing album: {:?}", album_folder);
+        println!("Processing album: {:?}", album.path);
 
         // Check for spectrograms and generate if needed
-        if let Err(e) = check_and_generate_spectrograms(&album_folder) {
+        if let Err(e) = check_and_generate_spectrograms(&album.path) {
             eprintln!("Error with spectrograms: {}. Skipping this album.", e);
             continue;
         }
 
         // Check folder structure
-        if let Err(e) = check_folder_structure(&album_folder) {
+        if let Err(e) = check_folder_structure(&album.path) {
             eprintln!("Error in folder structure: {}. Skipping this album.", e);
             continue;
         }
 
         // Extract album info from FLAC
-        let mut album_info = match extract_album_info(&album_folder).await {
+        let mut album_info = match Album::new().extract_album_info(&album.path).await {
             Ok(info) => info,
             Err(e) => {
                 eprintln!("Error extracting album info: {}. Skipping this album.", e);
@@ -72,18 +62,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // Upload cover image once for all versions
-        let image_url = match upload_cover_to_imgbb(&album_folder, config.imgbb_key.clone(), config.dry_run).await {
-            Ok(url) => url,
-            Err(e) => {
-                eprintln!("Error uploading cover image: {}. Skipping this album.", e);
-                continue;
-            }
-        };
+        if !config.dry_run {
+            // Upload cover image once for all versions
+            album_info.cover_image_url = match imgbb_api.upload(&album_info.cover_image_buf.clone().unwrap()).await {
+                Ok(url) => Some(url),
+                Err(e) => {
+                    eprintln!("Error uploading cover image: {}. Skipping this album.", e);
+                    continue;
+                }
+            };
+        }
 
-        let mut versions_to_process = vec![];
+        let mut versions_to_process: Vec<(album::Version, PathBuf)> = vec![];
         // Find the first FLAC file in the album folder
-        let first_flac_file = fs::read_dir(album_folder.clone())?
+        let first_flac_file = fs::read_dir(&album.path)?
             .filter_map(Result::ok)
             .find(|entry| {
                 entry.path().extension()
@@ -93,55 +85,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let flac_bit_depth = get_flac_bit_depth(&first_flac_file.path())?;
 
         if flac_bit_depth == 24 {
-            versions_to_process.push(("FLAC24", album_folder.clone()));
+            versions_to_process.push((Version::FLAC24, album.path.clone()));
 
             // Transcode to 16-bit FLAC
-            let flac16_folder = transcode_album(&album_folder, "FLAC").await?;
+            let flac16_folder = transcode_album(&album.path, "FLAC").await?;
 
-            versions_to_process.push(("FLAC", flac16_folder));
+            versions_to_process.push((Version::FLAC16, flac16_folder));
         } else {
-            versions_to_process.push(("FLAC", album_folder.clone()));
+            versions_to_process.push((Version::FLAC16, album.path.clone()));
         }
 
         // Transcode if requested
         if config.transcode_320 {
-            match transcode_album(&album_folder, "320").await {
-                Ok(folder) => versions_to_process.push(("320", folder)),
+            match transcode_album(&album.path, "320").await {
+                Ok(folder) => versions_to_process.push((Version::MP3320, folder)),
                 Err(e) => eprintln!("Error transcoding to 320: {}. Skipping this version.", e),
             }
         }
         if config.transcode_v0 {
-            match transcode_album(&album_folder, "V0").await {
-                Ok(folder) => versions_to_process.push(("V0", folder)),
+            match transcode_album(&album.path, "V0").await {
+                Ok(folder) => versions_to_process.push((Version::MP3V0, folder)),
                 Err(e) => eprintln!("Error transcoding to V0: {}. Skipping this version.", e),
             }
         }
 
         for (version, folder) in versions_to_process {
             match version {
-                "FLAC24" => {
+                Version::FLAC24 => {
                     album_info.format = "FLAC".to_string();
                     album_info.bit_depth = 24;
                     album_info.bitrate = "24bit Lossless".to_string();
 
                 }
-                "FLAC" => {
+                Version::FLAC16 => {
                     album_info.format = "FLAC".to_string();
                     album_info.bit_depth = 16;
                     album_info.bitrate = "Lossless".to_string();
                 }
-                "320" => {
+                Version::MP3320 => {
                     album_info.format = "MP3".to_string();
                     album_info.bit_depth = 16;
                     album_info.bitrate = "320".to_string();
 
                 }
-                "V0" => {
+                Version::MP3V0 => {
                     album_info.format = "MP3".to_string();
                     album_info.bit_depth = 16;
                     album_info.bitrate = "V0 (VBR)".to_string();
                 }
-                _ => {}
             }
 
             println!("Processing {} version", version);
@@ -167,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             // Upload torrent
-            if let Err(e) = api.upload_torrent(&torrent_file, album_info.clone(), image_url.clone(), config.dry_run).await {
+            if let Err(e) = ops_api.upload_torrent(&torrent_file, album_info.clone(), config.dry_run).await {
                 eprintln!("Error uploading torrent: {}. Skipping this version.", e);
                 continue;
             }
@@ -297,344 +288,6 @@ async fn move_file_with_retry(
         std::io::ErrorKind::Other,
         "Failed to move file after maximum retries",
     ))
-}
-
-fn scan_directory(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    let mut album_folders = Vec::new();
-
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            // Check if the directory name ends with "-spectrograms"
-            if let Some(dir_name) = path.file_name() {
-                if !dir_name.to_str().unwrap_or("").ends_with("-spectrograms") {
-                    album_folders.push(path);
-                }
-            }
-        }
-    }
-
-    if album_folders.is_empty() {
-        Err("No album folders found in directory".into())
-    } else {
-        Ok(album_folders)
-    }
-}
-
-async fn extract_album_info(album_folder: &Path) -> Result<AlbumInfo, Box<dyn std::error::Error>> {
-    let mut audio_files = Vec::new();
-    for entry in fs::read_dir(album_folder)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() && (path.extension().map_or(false, |ext| ext == "flac" || ext == "mp3")) {
-            audio_files.push(path);
-        }
-    }
-
-    if audio_files.is_empty() {
-        return Err("No FLAC or MP3 files found in album folder".into());
-    }
-
-    let src = std::fs::File::open(&audio_files[0])?;
-    let mss = MediaSourceStream::new(Box::new(src), Default::default());
-
-    let hint = Hint::new();
-    let format_opts: FormatOptions = Default::default();
-    let metadata_opts: MetadataOptions = Default::default();
-
-    let probed =
-        symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
-    let mut format = probed.format;
-    let metadata = format.metadata();
-
-    let mut album_artist = String::new();
-    let mut album_title = String::new();
-    let mut year = None;
-    let mut record_label = None;
-    let mut genres = String::new();
-    let mut musicbrainz_id = String::new();
-
-    if let Some(metadata) = metadata.current() {
-        for tag in metadata.tags() {
-            match tag.std_key {
-                Some(StandardTagKey::AlbumArtist) => album_artist = tag.value.to_string(),
-                Some(StandardTagKey::Album) => album_title = tag.value.to_string(),
-                Some(StandardTagKey::Date) => year = tag.value.to_string().split('-').next().and_then(|y| y.parse().ok()),
-                Some(StandardTagKey::Label) => record_label = Some(tag.value.to_string()),
-                Some(StandardTagKey::Genre) => match &tag.value {
-                    symphonia::core::meta::Value::String(genre_str) => {
-                        let mapped_genres = map_genre_to_ops_tag(genre_str);
-                        if !mapped_genres.is_empty() {
-                            if !genres.is_empty() {
-                                genres.push_str(", ");
-                            }
-                            genres.push_str(&mapped_genres);
-                        }
-                    }
-                    _ => {}
-                },
-                Some(StandardTagKey::MusicBrainzAlbumId) => musicbrainz_id = tag.value.to_string(),
-                _ => {}
-            }
-        }
-    }
-
-    if musicbrainz_id.is_empty() {
-        return Err(
-            "No MusicBrainz ID found in metadata. Perhaps you need to process it with Picard"
-                .into(),
-        );
-    }
-
-    if album_artist.is_empty() || album_title.is_empty() || year.is_none() {
-        return Err("Missing essential metadata (album artist, album title, or year)".into());
-    }
-
-    // Handle multiple artists
-    let artists: Vec<String> = album_artist.split(" & ").map(|s| s.trim().to_string()).collect();
-
-    // Determine bitrate
-    let bitrate_string = if format.default_track().ok_or("No default track")?.codec_params.bits_per_sample.map_or(false, |b| b > 16) {
-        "24bit Lossless"
-    } else {
-        "Lossless"
-    };
-
-    // Set bitrate_int to 16 or 24
-    let bitrate_int = if bitrate_string == "24bit Lossless" { 24 } else { 16 };
-
-    // Determine sample rate
-    let sample_rate = format.default_track()
-        .ok_or("No default track")?
-        .codec_params
-        .sample_rate
-        .map(|s| {
-            let khz = s as f32 / 1000.0;
-            if (khz - khz.round()).abs() < 0.05 {
-                format!("{:.0}", khz)
-            } else {
-                format!("{:.1}", khz).trim_end_matches(".0").to_string()
-            }
-        })
-        .unwrap_or_else(|| "Unknown".to_string());
-
-    // Ask for release type (Album, EP, Single, etc.)
-    let release_type_choices = vec![
-        "Album",
-        "Soundtrack",
-        "EP",
-        "Anthology",
-        "Compilation",
-        "Sampler",
-        "Single",
-    ];
-
-    let release_type = Select::new()
-        .with_prompt("Select release type")
-        .items(&release_type_choices)
-        .interact()?;
-
-    let release_type = match release_type {
-        0 => "1", // Album
-        1 => "3", // Soundtrack
-        2 => "5", // EP
-        3 => "6", // Anthology
-        4 => "7", // Compilation
-        5 => "8", // Sampler
-        6 => "9", // Single
-        _ => unreachable!(),
-    };
-
-    Ok(AlbumInfo {
-        artist: artists.join(", "),
-        album: album_title,
-        year: year.unwrap(),
-        record_label,
-        media: "WEB".to_string(),
-        format: "FLAC".to_string(),
-        bitrate: bitrate_string.to_string(),
-        bit_depth: bitrate_int,
-        sample_rate: sample_rate.to_string(),
-        genres: genres.trim().to_string(),
-        description: generate_album_description(artists, musicbrainz_id).await?,
-        release_type: release_type.to_string(),
-    })
-}
-
-async fn generate_album_description(
-    artists: Vec<String>,
-    musicbrainz_id: String,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let release: Release = match Release::fetch()
-        .with_url_relations()
-        .with_genres()
-        .with_recordings()
-        .with_artists()
-        .id(&musicbrainz_id)
-        .execute()
-        .await
-    {
-        Ok(release) => release,
-        Err(e) => {
-            eprintln!("Failed to fetch release from MusicBrainz: {}", e);
-            println!("Release probably needs to be added to MusicBrainz or processed with Picard.");
-            return Err(e.into());
-        }
-    };
-
-    let mut description = String::new();
-
-    // Title
-    description.push_str(&format!(
-        "[size=2][b]{} - {}[/b][/size]\n",
-        artists.join(" & "), release.title
-    ));
-
-    // Year
-    if let Some(date) = release.clone().date {
-        // Convert date to full month name, day, year
-        let date = date.format("%B %e, %Y").to_string();
-        description.push_str(&format!("{}\n\n", date));
-    }
-
-    // Tracklist
-    description.push_str("[size=2][b]Tracklist[/b][/size]\n");
-    let mut total_length = 0;
-    for (_, medium) in release.media.iter().enumerate() {
-        for (_, media) in medium.iter().enumerate() {
-            for (_, tracks) in media.tracks.iter().enumerate() {
-                for (l, track) in tracks.iter().enumerate() {
-                    let length = track.length.unwrap_or(0) / 1000; // Convert to seconds
-                    let minutes = length / 60;
-                    let seconds = length % 60;
-                    description.push_str(&format!(
-                        "[b]{}.[/b] {} [i]({:02}:{:02})[/i]\n",
-                        l + 1,
-                        track.title,
-                        minutes,
-                        seconds
-                    ));
-                    total_length += length;
-                }
-            }
-        }
-    }
-
-    // Total length
-    let total_minutes = total_length / 60;
-    let total_seconds = total_length % 60;
-    description.push_str(&format!(
-        "\n[b]Total length:[/b] {:02}:{:02}\n",
-        total_minutes, total_seconds
-    ));
-
-    // External links
-    description.push_str("\nMore information: ");
-    let mut links = vec![format!(
-        "[url=https://musicbrainz.org/release/{}]Musicbrainz[/url]",
-        musicbrainz_id
-    )];
-
-    if let Some(relations) = release.relations {
-        let mut seen_links = std::collections::HashSet::new();
-        
-        for relation in relations {
-            match relation.content {
-                RelationContent::Url(url) => {
-                    let link = match url.resource {
-                        s if s.contains("deezer.com") => Some(("Deezer", s)),
-                        s if s.contains("music.apple.com") => Some(("Apple Music", s)),
-                        s if s.contains("tidal.com") => Some(("Tidal", s)),
-                        s if s.contains("spotify.com") => Some(("Spotify", s)),
-                        s if s.contains("youtube.com") => Some(("YouTube", s)),
-                        s if s.contains("bandcamp.com") => Some(("Bandcamp", s)),
-                        s if s.contains("discogs.com") => Some(("Discogs", s)),
-                        _ => None,
-                    };
-    
-                    if let Some((name, url)) = link {
-                        // Check if we've already seen this link
-                        if !seen_links.contains(&name) {
-                            links.push(format!("[url={}]{}[/url]", url, name));
-                            seen_links.insert(name);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    description.push_str(&links.join(" | "));
-
-    Ok(description)
-}
-
-use thiserror::Error;
-
-#[derive(Error, Debug)]
-enum ImgbbError {
-    #[error("Failed to upload image: {0}")]
-    UploadFailed(String),
-    #[error("Unexpected response format")]
-    UnexpectedResponse,
-}
-
-async fn upload_cover_to_imgbb(
-    album_folder: &Path,
-    imgbb_api_key: String,
-    dry_run: bool,
-) -> Result<String, Box<dyn std::error::Error>> {
-    if dry_run {
-        return Ok("https://i.ibb.co/w04Prt6/c1f64245afb2.jpg".to_string());
-    }
-
-    let cover_path = album_folder.join("cover.jpg");
-    let img_data = tokio::fs::read(&cover_path).await?;
-    let img = ImageReader::new(Cursor::new(img_data))
-        .with_guessed_format()?
-        .decode()?;
-
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)?;
-
-    let client = reqwest::Client::new();
-    let form = reqwest::multipart::Form::new()
-        .part(
-            "image",
-            reqwest::multipart::Part::bytes(buf)
-                .file_name("cover.jpg")
-                .mime_str("image/jpeg")?,
-        );
-
-    let response = client
-        .post(&format!("https://api.imgbb.com/1/upload?key={}", imgbb_api_key))
-        .multipart(form)
-        .send()
-        .await?
-        .json::<Value>()
-        .await?;
-
-    if let Some(true) = response.get("success").and_then(|s| s.as_bool()) {
-        if let Some(data) = response.get("data") {
-            if let Some(url) = data.get("url").and_then(|u| u.as_str()) {
-                println!("Uploaded cover image to Imgbb: {}", url);
-                return Ok(url.to_string());
-            }
-        }
-    }
-
-    if let Some(error) = response
-        .get("data")
-        .and_then(|d| d.get("error"))
-        .and_then(|e| e.as_str())
-    {
-        Err(Box::new(ImgbbError::UploadFailed(error.to_string())))
-    } else {
-        Err(Box::new(ImgbbError::UnexpectedResponse))
-    }
 }
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {

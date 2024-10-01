@@ -1,7 +1,5 @@
 use std::{fs, path::{Path, PathBuf}, process::Command, thread, time::Duration};
 
-use config::Config;
-
 use crate::config::AppConfig;
 
 fn create_torrent(album_path: &Path, output_dir: &Path, config: &AppConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {

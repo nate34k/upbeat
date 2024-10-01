@@ -1,7 +1,7 @@
 use reqwest;
 use std::path::Path;
 use tokio;
-use crate::album::info::AlbumInfo;
+use crate::album::Album;
 
 pub struct OpsAPI {
     client: reqwest::Client,
@@ -23,8 +23,7 @@ impl OpsAPI {
     pub async fn upload_torrent(
         &self,
         torrent_file: &Path,
-        album_info: AlbumInfo,
-        image_url: String,
+        album_info: Album,
         dry_run: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let url = format!("{}/ajax.php?action=upload", self.base_url);
@@ -41,6 +40,7 @@ impl OpsAPI {
         // ['ID' =>  9, 'Name' => 'Single'],
 
         let artists: Vec<&str> = album_info.artist.split(", ").collect();
+
         let mut form_data = vec![
             ("file_input", format!("(binary data: {})", file_name)),
             ("type", "0".to_string()),        // Music
@@ -50,7 +50,7 @@ impl OpsAPI {
             ("media", album_info.media.clone()),
             ("format", album_info.format.clone()),
             ("bitrate", album_info.bitrate.clone()),
-            ("image", image_url.clone()),
+            ("image", album_info.cover_image_url.clone().unwrap_or("".to_string())),
             ("album_desc", album_info.description.clone()),
             ("tags", album_info.genres.clone()),
             ("remaster", "1".to_string()),
