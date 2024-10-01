@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if tools are installed
     util::check_tools_installed().await?;
 
-    let api = OpsAPI::new(&config.ops_key, "https://orpheus.network");
+    let api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
     let album_folders = scan_directory(&config.directory)?;
 
     for album_folder in album_folders {
@@ -158,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Create or verify torrent file
-            let torrent_file = match create_or_verify_torrent(&new_folder_path, &config.directory, &config.announce_url).await {
+            let torrent_file = match create_or_verify_torrent(&new_folder_path, &config.directory, &config).await {
                 Ok(file) => file,
                 Err(e) => {
                     eprintln!("Error with torrent file: {}. Skipping this version.", e);
@@ -636,8 +636,6 @@ async fn upload_cover_to_imgbb(
         Err(Box::new(ImgbbError::UnexpectedResponse))
     }
 }
-
-use std::thread;
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();

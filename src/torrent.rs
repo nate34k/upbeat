@@ -1,6 +1,10 @@
 use std::{fs, path::{Path, PathBuf}, process::Command, thread, time::Duration};
 
-fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: String) -> Result<PathBuf, Box<dyn std::error::Error>> {
+use config::Config;
+
+use crate::config::AppConfig;
+
+fn create_torrent(album_path: &Path, output_dir: &Path, config: &AppConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_path.file_name().unwrap().to_str().unwrap();
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);
@@ -13,6 +17,12 @@ fn create_torrent(album_path: &Path, output_dir: &Path, announce_url: String) ->
             println!("Torrent file already exists. Removing it before creating a new one.");
             fs::remove_file(&torrent_path)?;
         }
+
+        let announce_url = match config.torrent_host.as_str() {
+            "OPS" => format!("https://home.opsfet.ch/{}/announce", config.torrent_passkey),
+            "RED" => format!("https://redacted.ch/{}/announce", config.torrent_passkey),
+            _ => return Err("Invalid site specified")?,
+        };
 
         let output = Command::new("imdl")
             .arg("torrent")
@@ -62,7 +72,7 @@ async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<()
     Ok(())
 }
 
-pub async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, announce_url: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, config: &AppConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);
@@ -71,7 +81,7 @@ pub async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, an
         verify_torrent_file(album_folder, album_name).await?;
         println!("Verified existing torrent file.");
     } else {
-        create_torrent(album_folder, output_dir, announce_url.to_string())?;
+        create_torrent(album_folder, output_dir, &config)?;
         println!("Created new torrent file.");
     }
 

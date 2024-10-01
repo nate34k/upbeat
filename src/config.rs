@@ -7,13 +7,14 @@ use std::fs;
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AppConfig {
     pub directory: PathBuf,
-    pub ops_key: String,
-    pub dry_run: bool,
     pub destination: PathBuf,
-    pub announce_url: String,
+    pub torrent_host: String,
+    pub torrent_api_key: String,
+    pub torrent_passkey: String,
     pub imgbb_key: String,
     pub transcode_320: bool,
     pub transcode_v0: bool,
+    pub dry_run: bool,
 }
 
 impl AppConfig {
@@ -29,13 +30,14 @@ impl AppConfig {
         if !config_path.exists() {
             let default_config = AppConfig {
                 directory: PathBuf::from("/path/to/your/album/directory"),
-                ops_key: "your_ops_api_key".to_string(),
-                dry_run: true,
                 destination: PathBuf::from("/path/to/destination/directory"),
-                announce_url: "your_announce_url".to_string(),
+                torrent_host: "OPS".to_string(),
+                torrent_api_key: "your_ops_api_key".to_string(),
+                torrent_passkey: "your_announce_url".to_string(),
                 imgbb_key: "your_imgbb_api_key".to_string(),
                 transcode_320: true,
                 transcode_v0: true,
+                dry_run: true,
             };
 
             let toml = toml::to_string_pretty(&default_config).expect("Failed to serialize default config");
