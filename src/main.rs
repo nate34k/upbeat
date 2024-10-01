@@ -4,7 +4,6 @@ use std::process::Command;
 use std::time::Duration;
 use album::Albums;
 use tokio;
-use crate::album::Album;
 use crate::torrent::create_or_verify_torrent;
 use crate::config::AppConfig;
 use crate::audio::transcode::*;
@@ -37,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut albums: Albums = Albums::new();
     albums.scan_directory(&config.directory).await?;
 
-    for album in albums.albums {
+    for mut album in albums.albums {
         println!("{}", "-".repeat(80));
         println!("Processing album: {:?}", album.path);
 
@@ -53,18 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        // Extract album info from FLAC
-        let mut album_info = match Album::new().extract_album_info(&album.path).await {
-            Ok(info) => info,
-            Err(e) => {
-                eprintln!("Error extracting album info: {}. Skipping this album.", e);
-                continue;
-            }
-        };
-
         if !config.dry_run {
             // Upload cover image once for all versions
-            album_info.cover_image_url = match imgbb_api.upload(&album_info.cover_image_buf.clone().unwrap()).await {
+            album.cover_image_url = match imgbb_api.upload(&album.cover_image_buf.clone().unwrap()).await {
                 Ok(url) => Some(url),
                 Err(e) => {
                     eprintln!("Error uploading cover image: {}. Skipping this album.", e);
@@ -112,41 +102,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (version, folder) in versions_to_process {
             match version {
                 Version::FLAC24 => {
-                    album_info.format = "FLAC".to_string();
-                    album_info.bit_depth = 24;
-                    album_info.bitrate = "24bit Lossless".to_string();
+                    album.format = "FLAC".to_string();
+                    album.bit_depth = 24;
+                    album.bitrate = "24bit Lossless".to_string();
 
                 }
                 Version::FLAC16 => {
-                    album_info.format = "FLAC".to_string();
-                    album_info.bit_depth = 16;
-                    album_info.bitrate = "Lossless".to_string();
+                    album.format = "FLAC".to_string();
+                    album.bit_depth = 16;
+                    album.bitrate = "Lossless".to_string();
                 }
                 Version::MP3320 => {
-                    album_info.format = "MP3".to_string();
-                    album_info.bit_depth = 16;
-                    album_info.bitrate = "320".to_string();
+                    album.format = "MP3".to_string();
+                    album.bit_depth = 16;
+                    album.bitrate = "320".to_string();
 
                 }
                 Version::MP3V0 => {
-                    album_info.format = "MP3".to_string();
-                    album_info.bit_depth = 16;
-                    album_info.bitrate = "V0 (VBR)".to_string();
+                    album.format = "MP3".to_string();
+                    album.bit_depth = 16;
+                    album.bitrate = "V0 (VBR)".to_string();
                 }
             }
 
             println!("Processing {} version", version);
 
             // Rename album folder
-            let new_folder_name = format!(
-                "{} - {} ({}) {{Web}} [{} {}-{}]",
-                album_info.artist, album_info.album, album_info.year, version, album_info.bit_depth, album_info.sample_rate
-            ).replace("FLAC24", "FLAC");
-            let new_folder_path = folder.parent().unwrap().join(&new_folder_name);
-            if let Err(e) = fs::rename(&folder, &new_folder_path) {
-                eprintln!("Error renaming album folder: {}. Skipping this version.", e);
-                continue;
-            }
+            let new_folder_path = match file::operations::rename_to_final_path(album.clone(), &version, &folder) {
+                Ok(_) => folder,
+                Err(e) => {
+                    eprintln!("Error renaming folder: {}. Skipping this version.", e);
+                    continue;
+                }
+            };
 
             // Create or verify torrent file
             let torrent_file = match create_or_verify_torrent(&new_folder_path, &config.directory, &config).await {
@@ -158,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             // Upload torrent
-            if let Err(e) = ops_api.upload_torrent(&torrent_file, album_info.clone(), config.dry_run).await {
+            if let Err(e) = ops_api.upload_torrent(&torrent_file, album.clone(), config.dry_run).await {
                 eprintln!("Error uploading torrent: {}. Skipping this version.", e);
                 continue;
             }

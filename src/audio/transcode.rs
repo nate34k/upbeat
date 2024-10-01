@@ -68,7 +68,7 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
                 while attempts < max_attempts {
                     attempts += 1;
 
-                    let status = Command::new("ffmpeg")
+                    let status = match Command::new("ffmpeg")
                         .arg("-loglevel")
                         .arg("quiet")
                         .arg("-i")
@@ -82,7 +82,13 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
                         .arg("3")
                         .arg("-y")
                         .arg(&output_file)
-                        .status().await?;
+                        .status().await {
+                        Ok(status) => status,
+                        Err(e) => {
+                            println!("Failed to transcode {:?}: {}", path, e);
+                            continue;
+                        }
+                    };
 
                     if status.success() {
                         break;

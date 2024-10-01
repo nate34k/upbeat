@@ -13,6 +13,11 @@ pub async fn check_tools_installed() -> Result<(), Box<dyn std::error::Error>> {
         tools_installed = false;
     }
 
+    if !check_ffmpeg_installed().await {
+        println!("ffmpeg is not installed");
+        tools_installed = false;
+    }
+
     if !tools_installed {
         return Err("Required tools not installed".into());
     }
@@ -20,7 +25,7 @@ pub async fn check_tools_installed() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub async fn check_imdl_installed() -> bool {
+async fn check_imdl_installed() -> bool {
     Command::new("imdl")
         .arg("--version")
         .output()
@@ -28,9 +33,17 @@ pub async fn check_imdl_installed() -> bool {
         .is_ok()
 }
 
-pub async fn check_sox_installed() -> bool {
+async fn check_sox_installed() -> bool {
     Command::new("sox")
         .arg("--version")
+        .output()
+        .await
+        .is_ok()
+}
+
+async fn check_ffmpeg_installed() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
         .output()
         .await
         .is_ok()
