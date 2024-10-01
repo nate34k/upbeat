@@ -1,0 +1,59 @@
+use config::{Config, ConfigError};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::fs;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AppConfig {
+    pub directory: PathBuf,
+    pub ops_key: String,
+    pub dry_run: bool,
+    pub destination: PathBuf,
+    pub announce_url: String,
+    pub imgbb_key: String,
+    pub transcode_320: bool,
+    pub transcode_v0: bool,
+}
+
+impl AppConfig {
+    pub fn new() -> Result<Self, ConfigError> {
+        let proj_dirs = ProjectDirs::from("io", "Pulsarr", "upbeat")
+            .expect("Failed to get project directories");
+        
+        let config_dir = proj_dirs.config_dir();
+        fs::create_dir_all(config_dir).expect("Failed to create config directory");
+        
+        let config_path = config_dir.join("config.toml");
+
+        if !config_path.exists() {
+            let default_config = AppConfig {
+                directory: PathBuf::from("/path/to/your/album/directory"),
+                ops_key: "your_ops_api_key".to_string(),
+                dry_run: true,
+                destination: PathBuf::from("/path/to/destination/directory"),
+                announce_url: "your_announce_url".to_string(),
+                imgbb_key: "your_imgbb_api_key".to_string(),
+                transcode_320: true,
+                transcode_v0: true,
+            };
+
+            let toml = toml::to_string_pretty(&default_config).expect("Failed to serialize default config");
+            fs::write(&config_path, toml).expect("Failed to write default config file");
+
+            println!("A new configuration file has been created at:");
+            println!("{}", config_path.display());
+            println!("Please edit this file with your settings and run the program again.");
+            std::process::exit(0);
+        }
+
+        let config = Config::builder()
+            .add_source(config::File::from(config_path))
+            .add_source(config::Environment::with_prefix("APP")
+                .separator("_")
+                .try_parsing(true))
+            .build()?;
+
+        config.try_deserialize()
+    }
+}
