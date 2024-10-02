@@ -40,6 +40,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", "-".repeat(80));
         println!("Processing album: {:?}", album.path);
 
+        // Rename the album folder
+        match file::operations::rename_to_final_path(&album) {
+            Ok(new_path) => {
+                println!("Renamed album folder to: {:?}", new_path);
+                album.path = new_path;
+            },
+            Err(e) => {
+                eprintln!("Error renaming folder: {}. Skipping this album.", e);
+                continue;
+            }
+        }
+
         // Check for spectrograms and generate if needed
         if let Err(e) = check_and_generate_spectrograms(&album.path) {
             eprintln!("Error with spectrograms: {}. Skipping this album.", e);
@@ -128,7 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Processing {} version", version);
 
             // Rename album folder
-            let new_folder_path = match file::operations::rename_to_final_path(album.clone(), &version, &folder) {
+            let new_folder_path = match file::operations::rename_to_final_path(&album) {
                 Ok(_) => folder,
                 Err(e) => {
                     eprintln!("Error renaming folder: {}. Skipping this version.", e);

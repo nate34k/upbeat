@@ -7,6 +7,7 @@ use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::{Meta
 
 use crate::genre_mapping::map_genre_to_ops_tag;
 
+#[derive(Debug, Clone)]
 pub enum Version {
     FLAC24,
     FLAC16,
@@ -70,6 +71,7 @@ pub struct Album {
     pub record_label: Option<String>,
     pub media: String,
     pub format: String,
+    pub version: Version,
     pub bitrate: String,
     pub bit_depth: i32,
     pub sample_rate: String,
@@ -91,6 +93,7 @@ impl Album {
             record_label: None,
             media: "None".to_string(),
             format: "None".to_string(),
+            version: Version::FLAC24,
             bitrate: "None".to_string(),
             bit_depth: 0,
             sample_rate: "None".to_string(),
@@ -185,6 +188,9 @@ impl Album {
     
         // Set bitrate_int to 16 or 24
         let bitrate_int = if bitrate_string == "24bit Lossless" { 24 } else { 16 };
+
+        // Set version to FLAC24 or FLAC16
+        let version = if bitrate_int == 24 { Version::FLAC24 } else { Version::FLAC16 };
     
         // Determine sample rate
         let sample_rate = format.default_track()
@@ -239,6 +245,7 @@ impl Album {
             record_label,
             media: "WEB".to_string(),
             format: "FLAC".to_string(),
+            version,
             bitrate: bitrate_string.to_string(),
             bit_depth: bitrate_int,
             sample_rate: sample_rate.to_string(),

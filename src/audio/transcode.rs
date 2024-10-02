@@ -5,7 +5,7 @@ use tokio::process::Command;
 
 pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
-    let output_folder = album_folder.parent().unwrap().join(format!("{} - {}", album_name, format));
+    let output_folder = album_folder.parent().unwrap().join(format!("{}", album_name).replace("FLAC", format));
 
     if output_folder.exists() {
         println!("Transcoded {} folder already exists: {:?}", format, output_folder);
