@@ -1,13 +1,25 @@
 use core::fmt;
-use std::{fmt::{Display, Formatter}, fs, path::{Path, PathBuf}};
+use std::{
+    fmt::{Display, Formatter},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use dialoguer::Select;
-use musicbrainz_rs::{entity::{relations::RelationContent, release::Release}, Fetch};
-use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::{MetadataOptions, StandardTagKey}, probe::Hint};
+use musicbrainz_rs::{
+    entity::{relations::RelationContent, release::Release},
+    Fetch,
+};
+use symphonia::core::{
+    formats::FormatOptions,
+    io::MediaSourceStream,
+    meta::{MetadataOptions, StandardTagKey},
+    probe::Hint,
+};
 
 use crate::genre_mapping::map_genre_to_ops_tag;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version {
     FLAC24,
     FLAC16,
@@ -107,45 +119,59 @@ impl Album {
         }
     }
 
-    pub async fn extract_album_info(self, album_folder: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn extract_album_info(
+        self,
+        album_folder: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut audio_files = Vec::new();
         for entry in fs::read_dir(album_folder)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && (path.extension().map_or(false, |ext| ext == "flac" || ext == "mp3")) {
+            if path.is_file()
+                && (path
+                    .extension()
+                    .map_or(false, |ext| ext == "flac"))
+            {
                 audio_files.push(path);
             }
         }
-    
+
         if audio_files.is_empty() {
             return Err("No FLAC or MP3 files found in album folder".into());
         }
-    
+
         let src = std::fs::File::open(&audio_files[0])?;
         let mss = MediaSourceStream::new(Box::new(src), Default::default());
-    
+
         let hint = Hint::new();
         let format_opts: FormatOptions = Default::default();
         let metadata_opts: MetadataOptions = Default::default();
-    
+
         let probed =
             symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
         let mut format = probed.format;
         let metadata = format.metadata();
-    
+
         let mut album_artist = String::new();
         let mut album_title = String::new();
         let mut year = None;
         let mut record_label = None;
         let mut genres = String::new();
         let mut musicbrainz_id = String::new();
-    
+
         if let Some(metadata) = metadata.current() {
             for tag in metadata.tags() {
                 match tag.std_key {
                     Some(StandardTagKey::AlbumArtist) => album_artist = tag.value.to_string(),
                     Some(StandardTagKey::Album) => album_title = tag.value.to_string(),
-                    Some(StandardTagKey::Date) => year = tag.value.to_string().split('-').next().and_then(|y| y.parse().ok()),
+                    Some(StandardTagKey::Date) => {
+                        year = tag
+                            .value
+                            .to_string()
+                            .split('-')
+                            .next()
+                            .and_then(|y| y.parse().ok())
+                    }
                     Some(StandardTagKey::Label) => record_label = Some(tag.value.to_string()),
                     Some(StandardTagKey::Genre) => match &tag.value {
                         symphonia::core::meta::Value::String(genre_str) => {
@@ -159,41 +185,68 @@ impl Album {
                         }
                         _ => {}
                     },
-                    Some(StandardTagKey::MusicBrainzAlbumId) => musicbrainz_id = tag.value.to_string(),
+                    Some(StandardTagKey::MusicBrainzAlbumId) => {
+                        musicbrainz_id = tag.value.to_string()
+                    }
                     _ => {}
                 }
             }
         }
-    
+
+        // If label is [no-label], set it to None
+        if let Some(label) = record_label.clone() {
+            if label == "[no-label]" {
+                record_label = None;
+            }
+        }
+
         if musicbrainz_id.is_empty() {
             return Err(
                 "No MusicBrainz ID found in metadata. Perhaps you need to process it with Picard"
                     .into(),
             );
         }
-    
+
         if album_artist.is_empty() || album_title.is_empty() || year.is_none() {
             return Err("Missing essential metadata (album artist, album title, or year)".into());
         }
-    
+
         // Handle multiple artists
-        let artists: Vec<String> = album_artist.split(" & ").map(|s| s.trim().to_string()).collect();
-    
+        let artists: Vec<String> = album_artist
+            .split(" & ")
+            .map(|s| s.trim().to_string())
+            .collect();
+
         // Determine bitrate
-        let bitrate_string = if format.default_track().ok_or("No default track")?.codec_params.bits_per_sample.map_or(false, |b| b > 16) {
+        let bitrate_string = if format
+            .default_track()
+            .ok_or("No default track")?
+            .codec_params
+            .bits_per_sample
+            .map_or(false, |b| b > 16)
+        {
             "24bit Lossless"
         } else {
             "Lossless"
         };
-    
+
         // Set bitrate_int to 16 or 24
-        let bitrate_int = if bitrate_string == "24bit Lossless" { 24 } else { 16 };
+        let bitrate_int = if bitrate_string == "24bit Lossless" {
+            24
+        } else {
+            16
+        };
 
         // Set version to FLAC24 or FLAC16
-        let version = if bitrate_int == 24 { Version::FLAC24 } else { Version::FLAC16 };
-    
+        let version = if bitrate_int == 24 {
+            Version::FLAC24
+        } else {
+            Version::FLAC16
+        };
+
         // Determine sample rate
-        let sample_rate = format.default_track()
+        let sample_rate = format
+            .default_track()
             .ok_or("No default track")?
             .codec_params
             .sample_rate
@@ -206,7 +259,7 @@ impl Album {
                 }
             })
             .unwrap_or_else(|| "Unknown".to_string());
-    
+
         // Ask for release type (Album, EP, Single, etc.)
         let release_type_choices = vec![
             "Album",
@@ -217,12 +270,13 @@ impl Album {
             "Sampler",
             "Single",
         ];
-    
+
+        println!("Select release type for {} - {}", artists.join(", "), album_title);
         let release_type = Select::new()
             .with_prompt("Select release type")
             .items(&release_type_choices)
             .interact()?;
-    
+
         let release_type = match release_type {
             0 => "1", // Album
             1 => "3", // Soundtrack
@@ -234,10 +288,15 @@ impl Album {
             _ => unreachable!(),
         };
 
-        let description = self.clone().generate_album_description(artists.clone(), musicbrainz_id).await?;
+        let description = self
+            .clone()
+            .generate_album_description(artists.clone(), musicbrainz_id)
+            .await?;
         let cover_image_path = self.get_cover_image_path(album_folder);
-        let cover_image_buf = cover_image_path.as_ref().and_then(|path| self.get_buf_from_path(Path::new(path)));
-    
+        let cover_image_buf = cover_image_path
+            .as_ref()
+            .and_then(|path| self.get_buf_from_path(Path::new(path)));
+
         Ok(Album {
             artist: artists.join(", "),
             album: album_title,
@@ -258,7 +317,7 @@ impl Album {
             cover_image_url: None,
         })
     }
-    
+
     async fn generate_album_description(
         self,
         artists: Vec<String>,
@@ -276,26 +335,29 @@ impl Album {
             Ok(release) => release,
             Err(e) => {
                 eprintln!("Failed to fetch release from MusicBrainz: {}", e);
-                println!("Release probably needs to be added to MusicBrainz or processed with Picard.");
+                println!(
+                    "Release probably needs to be added to MusicBrainz or processed with Picard."
+                );
                 return Err(e.into());
             }
         };
-    
+
         let mut description = String::new();
-    
+
         // Title
         description.push_str(&format!(
             "[size=2][b]{} - {}[/b][/size]\n",
-            artists.join(" & "), release.title
+            artists.join(" & "),
+            release.title
         ));
-    
+
         // Year
         if let Some(date) = release.clone().date {
             // Convert date to full month name, day, year
             let date = date.format("%B %e, %Y").to_string();
             description.push_str(&format!("{}\n\n", date));
         }
-    
+
         // Tracklist
         description.push_str("[size=2][b]Tracklist[/b][/size]\n");
         let mut total_length = 0;
@@ -303,9 +365,14 @@ impl Album {
             for (_, media) in medium.iter().enumerate() {
                 for (_, tracks) in media.tracks.iter().enumerate() {
                     for (l, track) in tracks.iter().enumerate() {
-                        let length = track.length.unwrap_or(0) / 1000; // Convert to seconds
+                        println!("{} - {:?}", track.title, track.length);
+                        // Convert milliseconds to seconds, rounding to the nearest second
+                        let length = (track.length.unwrap() as f64 / 1000.0).round() as i32;
+                        println!("Length: {}", length);
                         let minutes = length / 60;
-                        let seconds = length % 60;
+                        // Always round to the nearest second
+                        let seconds = (length % 60) % 60;
+                        println!("{:02}:{:02}", minutes, seconds);
                         description.push_str(&format!(
                             "[b]{}.[/b] {} [i]({:02}:{:02})[/i]\n",
                             l + 1,
@@ -313,30 +380,32 @@ impl Album {
                             minutes,
                             seconds
                         ));
-                        total_length += length;
+                        total_length += track.length.unwrap();
                     }
                 }
             }
         }
-    
-        // Total length
+
+        // Total length is in milliseconds
+        let total_length = (total_length as f64 / 1000.0).round() as i32;
         let total_minutes = total_length / 60;
-        let total_seconds = total_length % 60;
+        let total_seconds = (total_length % 60) % 60;
         description.push_str(&format!(
             "\n[b]Total length:[/b] {:02}:{:02}\n",
             total_minutes, total_seconds
         ));
-    
+        println!("Total length: {:02}:{:02}", total_minutes, total_seconds);
+
         // External links
         description.push_str("\nMore information: ");
         let mut links = vec![format!(
             "[url=https://musicbrainz.org/release/{}]Musicbrainz[/url]",
             musicbrainz_id
         )];
-    
+
         if let Some(relations) = release.relations {
             let mut seen_links = std::collections::HashSet::new();
-            
+
             for relation in relations {
                 match relation.content {
                     RelationContent::Url(url) => {
@@ -348,9 +417,10 @@ impl Album {
                             s if s.contains("youtube.com") => Some(("YouTube", s)),
                             s if s.contains("bandcamp.com") => Some(("Bandcamp", s)),
                             s if s.contains("discogs.com") => Some(("Discogs", s)),
+                            s if s.contains("qobuz.com") => Some(("Qobuz", s)),
                             _ => None,
                         };
-        
+
                         if let Some((name, url)) = link {
                             // Check if we've already seen this link
                             if !seen_links.contains(&name) {
@@ -363,9 +433,9 @@ impl Album {
                 }
             }
         }
-    
+
         description.push_str(&links.join(" | "));
-    
+
         Ok(description)
     }
 

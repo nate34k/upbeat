@@ -1,25 +1,24 @@
+use crate::album::*;
+use crate::api::imgbb::*;
+use crate::api::ops::*;
+use crate::audio::transcode::*;
+use crate::config::AppConfig;
+use crate::torrent::create_or_verify_torrent;
+use album::Albums;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use album::Albums;
 use tokio;
-use crate::torrent::create_or_verify_torrent;
-use crate::config::AppConfig;
-use crate::audio::transcode::*;
-use crate::api::ops::*;
-use crate::api::imgbb::*;
-use crate::album::*;
 
-mod genre_mapping;
 mod album;
+mod api;
+mod audio;
+mod config;
+mod file;
+mod genre_mapping;
 mod torrent;
 mod util;
-mod config;
-mod audio;
-mod file;
-mod api;
-
 
 // TODO: Add clap arg for forcing a dry run
 
@@ -45,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(new_path) => {
                 println!("Renamed album folder to: {:?}", new_path);
                 album.path = new_path;
-            },
+            }
             Err(e) => {
                 eprintln!("Error renaming folder: {}. Skipping this album.", e);
                 continue;
@@ -66,7 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if !config.dry_run {
             // Upload cover image once for all versions
-            album.cover_image_url = match imgbb_api.upload(&album.cover_image_buf.clone().unwrap()).await {
+            album.cover_image_url = match imgbb_api
+                .upload(&album.cover_image_buf.clone().unwrap())
+                .await
+            {
                 Ok(url) => Some(url),
                 Err(e) => {
                     eprintln!("Error uploading cover image: {}. Skipping this album.", e);
@@ -80,7 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let first_flac_file = fs::read_dir(&album.path)?
             .filter_map(Result::ok)
             .find(|entry| {
-                entry.path().extension()
+                entry
+                    .path()
+                    .extension()
                     .map_or(false, |ext| ext.to_str().unwrap_or("") == "flac")
             })
             .ok_or("No FLAC files found in the album folder")?;
@@ -90,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             versions_to_process.push((Version::FLAC24, album.path.clone()));
 
             // Transcode to 16-bit FLAC
-            let flac16_folder = transcode_album(&album.path, "FLAC").await?;
+            let flac16_folder = transcode_album(&album.path, &Version::FLAC16).await?;
 
             versions_to_process.push((Version::FLAC16, flac16_folder));
         } else {
@@ -99,13 +103,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Transcode if requested
         if config.transcode_320 {
-            match transcode_album(&album.path, "320").await {
+            match transcode_album(&album.path, &Version::MP3320).await {
                 Ok(folder) => versions_to_process.push((Version::MP3320, folder)),
                 Err(e) => eprintln!("Error transcoding to 320: {}. Skipping this version.", e),
             }
         }
         if config.transcode_v0 {
-            match transcode_album(&album.path, "V0").await {
+            match transcode_album(&album.path, &Version::MP3V0).await {
                 Ok(folder) => versions_to_process.push((Version::MP3V0, folder)),
                 Err(e) => eprintln!("Error transcoding to V0: {}. Skipping this version.", e),
             }
@@ -117,7 +121,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     album.format = "FLAC".to_string();
                     album.bit_depth = 24;
                     album.bitrate = "24bit Lossless".to_string();
-
                 }
                 Version::FLAC16 => {
                     album.format = "FLAC".to_string();
@@ -128,7 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     album.format = "MP3".to_string();
                     album.bit_depth = 16;
                     album.bitrate = "320".to_string();
-
                 }
                 Version::MP3V0 => {
                     album.format = "MP3".to_string();
@@ -138,27 +140,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             println!("Processing {} version", version);
-
-            // Rename album folder
-            let new_folder_path = match file::operations::rename_to_final_path(&album) {
-                Ok(_) => folder,
-                Err(e) => {
-                    eprintln!("Error renaming folder: {}. Skipping this version.", e);
-                    continue;
-                }
-            };
+            println!("Folder: {}", folder.display());
 
             // Create or verify torrent file
-            let torrent_file = match create_or_verify_torrent(&new_folder_path, &config.directory, &config).await {
-                Ok(file) => file,
-                Err(e) => {
-                    eprintln!("Error with torrent file: {}. Skipping this version.", e);
-                    continue;
-                }
-            };
+            let torrent_file =
+                match create_or_verify_torrent(&folder, &config.directory, &config).await {
+                    Ok(file) => file,
+                    Err(e) => {
+                        eprintln!("Error with torrent file: {}. Skipping this version.", e);
+                        continue;
+                    }
+                };
 
+            if config.skip_flac_upload && (version == Version::FLAC24 || version == Version::FLAC16)
+            {
+                println!("Skipping flac upload");
+                continue;
+            }
             // Upload torrent
-            if let Err(e) = ops_api.upload_torrent(&torrent_file, album.clone(), config.dry_run).await {
+            if let Err(e) = ops_api
+                .upload_torrent(&torrent_file, album.clone(), config.dry_run)
+                .await
+            {
                 eprintln!("Error uploading torrent: {}. Skipping this version.", e);
                 continue;
             }
@@ -167,7 +170,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Move files if not a dry run
             if !config.dry_run {
-                if let Err(e) = move_processed_files(&new_folder_path, &torrent_file, &config.destination).await {
+                if let Err(e) =
+                    move_processed_files(&folder, &torrent_file, &config.destination).await
+                {
                     eprintln!("Error moving processed files: {}", e);
                 }
             } else {
@@ -179,7 +184,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn move_processed_files(album_folder: &Path, torrent_file: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn move_processed_files(
+    album_folder: &Path,
+    torrent_file: &Path,
+    destination: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dest_album_path = destination.join(album_folder.file_name().unwrap());
     let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
 
@@ -292,7 +301,10 @@ async fn move_file_with_retry(
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
-    let spectrograms_dir = album_folder.parent().unwrap().join(format!("{}-spectrograms", album_name));
+    let spectrograms_dir = album_folder
+        .parent()
+        .unwrap()
+        .join(format!("{}-spectrograms", album_name));
 
     let mut spectrograms_generated = false;
 
@@ -307,7 +319,12 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 let path = entry.path();
-                if path.is_file() && matches!(path.extension()?.to_str()?, "wav" | "mp3" | "flac" | "ogg" | "m4a") {
+                if path.is_file()
+                    && matches!(
+                        path.extension()?.to_str()?,
+                        "wav" | "mp3" | "flac" | "ogg" | "m4a"
+                    )
+                {
                     Some(path)
                 } else {
                     None
@@ -321,7 +338,9 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
 
         // Generate spectrograms for each audio file
         for file in audio_files {
-            let output_file = spectrograms_dir.join(file.file_stem().unwrap()).with_extension("png");
+            let output_file = spectrograms_dir
+                .join(file.file_stem().unwrap())
+                .with_extension("png");
             let status = Command::new("sox")
                 .arg(&file)
                 .arg("-n")

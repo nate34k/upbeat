@@ -1,8 +1,8 @@
 use config::{Config, ConfigError};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AppConfig {
@@ -15,16 +15,17 @@ pub struct AppConfig {
     pub transcode_320: bool,
     pub transcode_v0: bool,
     pub dry_run: bool,
+    pub skip_flac_upload: bool,
 }
 
 impl AppConfig {
     pub fn new() -> Result<Self, ConfigError> {
         let proj_dirs = ProjectDirs::from("io", "Pulsarr", "upbeat")
             .expect("Failed to get project directories");
-        
+
         let config_dir = proj_dirs.config_dir();
         fs::create_dir_all(config_dir).expect("Failed to create config directory");
-        
+
         let config_path = config_dir.join("config.toml");
 
         if !config_path.exists() {
@@ -38,9 +39,11 @@ impl AppConfig {
                 transcode_320: true,
                 transcode_v0: true,
                 dry_run: true,
+                skip_flac_upload: false,
             };
 
-            let toml = toml::to_string_pretty(&default_config).expect("Failed to serialize default config");
+            let toml = toml::to_string_pretty(&default_config)
+                .expect("Failed to serialize default config");
             fs::write(&config_path, toml).expect("Failed to write default config file");
 
             println!("A new configuration file has been created at:");
@@ -51,9 +54,11 @@ impl AppConfig {
 
         let config = Config::builder()
             .add_source(config::File::from(config_path))
-            .add_source(config::Environment::with_prefix("APP")
-                .separator("_")
-                .try_parsing(true))
+            .add_source(
+                config::Environment::with_prefix("APP")
+                    .separator("_")
+                    .try_parsing(true),
+            )
             .build()?;
 
         config.try_deserialize()

@@ -1,8 +1,18 @@
-use std::{fs, path::{Path, PathBuf}, process::Command, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
+};
 
 use crate::config::AppConfig;
 
-fn create_torrent(album_path: &Path, output_dir: &Path, config: &AppConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn create_torrent(
+    album_path: &Path,
+    output_dir: &Path,
+    config: &AppConfig,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_path.file_name().unwrap().to_str().unwrap();
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);
@@ -40,7 +50,10 @@ fn create_torrent(album_path: &Path, output_dir: &Path, config: &AppConfig) -> R
             return Ok(torrent_path);
         } else {
             let error_message = String::from_utf8_lossy(&output.stderr);
-            eprintln!("Failed to create torrent on attempt {}: {}", attempt, error_message);
+            eprintln!(
+                "Failed to create torrent on attempt {}: {}",
+                attempt, error_message
+            );
 
             if attempt < 3 {
                 println!("Retrying in 5 seconds...");
@@ -52,7 +65,10 @@ fn create_torrent(album_path: &Path, output_dir: &Path, config: &AppConfig) -> R
     Err("Failed to create torrent after 3 attempts".into())
 }
 
-async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn verify_torrent_file(
+    album_folder: &Path,
+    album_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let torrent_name = format!("{}.torrent", album_name);
     // Pop one level up
     let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
@@ -64,13 +80,21 @@ async fn verify_torrent_file(album_folder: &Path, album_name: &str) -> Result<()
         .output()?;
 
     if !output.status.success() {
-        return Err(format!("Failed to verify torrent: {}", String::from_utf8_lossy(&output.stderr)).into());
+        return Err(format!(
+            "Failed to verify torrent: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
     }
 
     Ok(())
 }
 
-pub async fn create_or_verify_torrent(album_folder: &Path, output_dir: &Path, config: &AppConfig) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub async fn create_or_verify_torrent(
+    album_folder: &Path,
+    output_dir: &Path,
+    config: &AppConfig,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);

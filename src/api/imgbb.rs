@@ -26,13 +26,12 @@ impl ImgbbAPI {
     }
 
     pub async fn upload(&self, image: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
-        let form = reqwest::multipart::Form::new()
-            .part(
-                "image",
-                reqwest::multipart::Part::bytes(image.to_vec())
-                    .file_name("cover.jpg")
-                    .mime_str("image/jpeg")?,
-            );
+        let form = reqwest::multipart::Form::new().part(
+            "image",
+            reqwest::multipart::Part::bytes(image.to_vec())
+                .file_name("cover.jpg")
+                .mime_str("image/jpeg")?,
+        );
 
         let response = self
             .client

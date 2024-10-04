@@ -26,19 +26,11 @@ pub async fn check_tools_installed() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn check_imdl_installed() -> bool {
-    Command::new("imdl")
-        .arg("--version")
-        .output()
-        .await
-        .is_ok()
+    Command::new("imdl").arg("--version").output().await.is_ok()
 }
 
 async fn check_sox_installed() -> bool {
-    Command::new("sox")
-        .arg("--version")
-        .output()
-        .await
-        .is_ok()
+    Command::new("sox").arg("--version").output().await.is_ok()
 }
 
 async fn check_ffmpeg_installed() -> bool {

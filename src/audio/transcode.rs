@@ -1,23 +1,63 @@
-use std::{fs, path::{Path, PathBuf}, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
-use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+use symphonia::core::{
+    formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
+};
 use tokio::process::Command;
 
-pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+use crate::Version;
+
+pub async fn transcode_album(
+    album_folder: &Path,
+    version: &Version,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let album_name = album_folder.file_name().unwrap().to_str().unwrap();
-    let output_folder = album_folder.parent().unwrap().join(format!("{}", album_name).replace("FLAC", format));
+
+    let version_string = format!("{}", version);
+    println!("Version string: {}", version_string);
+
+    let output_folder = match version {
+        &Version::FLAC16 => album_folder.parent().unwrap().join(
+            format!("{}", album_name)
+                .replace("FLAC 24bit", "FLAC 16bit")
+                .replace("FLAC 16bit", "FLAC 16bit") // No change needed
+                .replace("48kHz", "44.1kHz"),
+        ),
+        &Version::MP3320 => album_folder.parent().unwrap().join(
+            format!("{}", album_name)
+                .replace("FLAC 24bit", "MP3 320 16bit")
+                .replace("FLAC 16bit", "MP3 320 16bit")
+                .replace("48kHz", "44.1kHz"),
+        ),
+        &Version::MP3V0 => album_folder.parent().unwrap().join(
+            format!("{}", album_name)
+                .replace("FLAC 24bit", "MP3 V0 16bit")
+                .replace("FLAC 16bit", "MP3 V0 16bit")
+                .replace("48kHz", "44.1kHz"),
+        ),
+        _ => unreachable!(),
+    };
 
     if output_folder.exists() {
-        println!("Transcoded {} folder already exists: {:?}", format, output_folder);
+        println!(
+            "Transcoded {} folder already exists: {:?}",
+            version, output_folder
+        );
         return Ok(output_folder);
     }
 
-    println!("Creating transcoded {} folder: {:?}", format, output_folder);
+    println!(
+        "Creating transcoded {} folder: {:?}",
+        version, output_folder
+    );
     fs::create_dir(&output_folder)?;
 
-    let mut flac_16bit_folder = None;
-
-    println!("Transcoding to {}...", format);
+    println!("Transcoding to {}...", version);
     for entry in fs::read_dir(album_folder)? {
         let entry = entry?;
         let path = entry.path();
@@ -25,7 +65,7 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
         if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
             let bit_depth = get_flac_bit_depth(&path)?;
 
-            if bit_depth == 24 && format == "FLAC" {
+            if bit_depth == 24 && version == &Version::FLAC16 {
                 // Create 16-bit FLAC
                 let output_file = output_folder.join(path.file_name().unwrap());
                 let status = Command::new("sox")
@@ -39,26 +79,35 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
                     .arg("-L")
                     .arg("44100")
                     .arg("dither")
-                    .status().await?;
+                    .status()
+                    .await?;
 
                 if !status.success() {
-                    return Err(format!("Failed to convert 24-bit FLAC to 16-bit: {:?}", path).into());
+                    return Err(
+                        format!("Failed to convert 24-bit FLAC to 16-bit: {:?}", path).into(),
+                    );
                 }
+            } else if version != &Version::FLAC16 {
+                // Use 16 bit FLAC as source for MP3 transcodes
+                // Find the corresponding 16-bit FLAC file
+                let source_file = album_folder.join(
+                    path.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace("24bit", "16bit")
+                        .replace("48kHz", "44.1kHz"),
+                );
 
-                flac_16bit_folder = Some(output_folder.clone());
-            } else if format != "FLAC" {
-                // For MP3 transcoding, use 16-bit FLAC as source if available
-                let source_file = if let Some(ref flac_16bit) = flac_16bit_folder {
-                    flac_16bit.join(path.file_name().unwrap())
-                } else {
-                    path.clone()
-                };
+                println!("Using {:?} as source for {}", source_file, version);
 
-                let output_file = output_folder.join(path.file_name().unwrap()).with_extension("mp3");
+                let output_file = output_folder
+                    .join(path.file_name().unwrap())
+                    .with_extension("mp3");
 
-                let ffmpeg_args = match format {
-                    "320" => vec!["-b:a", "320k"],
-                    "V0" => vec!["-q:a", "0"],
+                let ffmpeg_args = match version {
+                    Version::MP3320 => vec!["-b:a", "320k"],
+                    Version::MP3V0 => vec!["-q:a", "0"],
                     _ => return Err("Invalid format specified".into()),
                 };
 
@@ -82,7 +131,9 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
                         .arg("3")
                         .arg("-y")
                         .arg(&output_file)
-                        .status().await {
+                        .status()
+                        .await
+                    {
                         Ok(status) => status,
                         Err(e) => {
                             println!("Failed to transcode {:?}: {}", path, e);
@@ -94,9 +145,16 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
                         break;
                     } else {
                         if attempts == max_attempts {
-                            return Err(format!("Failed to transcode {:?} after {} attempts", path, max_attempts).into());
+                            return Err(format!(
+                                "Failed to transcode {:?} after {} attempts",
+                                path, max_attempts
+                            )
+                            .into());
                         } else {
-                            println!("Transcoding attempt {} failed for {:?}. Retrying...", attempts, path);
+                            println!(
+                                "Transcoding attempt {} failed for {:?}. Retrying...",
+                                attempts, path
+                            );
                             thread::sleep(Duration::from_secs(2));
                         }
                     }
@@ -109,7 +167,10 @@ pub async fn transcode_album(album_folder: &Path, format: &str) -> Result<PathBu
         }
     }
 
-    println!("Transcoding to {} completed in {:?}", format, output_folder);
+    println!(
+        "Transcoding to {} completed in {:?}",
+        version, output_folder
+    );
     Ok(output_folder)
 }
 
@@ -121,7 +182,8 @@ pub fn get_flac_bit_depth(file_path: &Path) -> Result<u32, Box<dyn std::error::E
     let format_opts: FormatOptions = Default::default();
     let metadata_opts: MetadataOptions = Default::default();
 
-    let probed = symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
+    let probed =
+        symphonia::default::get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
     let format = probed.format;
 
     if let Some(track) = format.tracks().get(0) {

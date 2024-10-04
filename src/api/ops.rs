@@ -1,7 +1,7 @@
+use crate::album::Album;
 use reqwest;
 use std::path::Path;
 use tokio;
-use crate::album::Album;
 
 pub struct OpsAPI {
     client: reqwest::Client,
@@ -43,19 +43,21 @@ impl OpsAPI {
 
         let mut form_data = vec![
             ("file_input", format!("(binary data: {})", file_name)),
-            ("type", "0".to_string()),        // Music
+            ("type", "0".to_string()), // Music
             ("releasetype", album_info.release_type),
             ("title", album_info.album.clone()),
             ("year", album_info.year.to_string()),
             ("media", album_info.media.clone()),
             ("format", album_info.format.clone()),
             ("bitrate", album_info.bitrate.clone()),
-            ("image", album_info.cover_image_url.clone().unwrap_or("".to_string())),
+            (
+                "image",
+                album_info.cover_image_url.clone().unwrap_or("".to_string()),
+            ),
             ("album_desc", album_info.description.clone()),
             ("tags", album_info.genres.clone()),
             ("remaster", "1".to_string()),
             ("remaster_year", album_info.year.to_string()),
-            ("remaster_record_label", album_info.record_label.clone().unwrap_or("".to_string())),
         ];
 
         // Add artists and importance
@@ -79,8 +81,12 @@ impl OpsAPI {
         }
 
         if let Some(label) = album_info.record_label.clone() {
-            form = form.text("record_label", label.clone());
-            form_data.push(("record_label", label));
+            if label != "[no label]" {
+                form = form.text("record_label", label.clone());
+                form = form.text("remaster_record_label", label.clone());
+                form_data.push(("record_label", label.clone()));
+                form_data.push(("remaster_record_label", label.clone()));
+            }
         }
 
         if dry_run {
