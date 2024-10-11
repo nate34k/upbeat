@@ -269,6 +269,8 @@ impl Album {
             "Compilation",
             "Sampler",
             "Single",
+            "Demo",
+            "Live album",
         ];
 
         println!("Select release type for {} - {}", artists.join(", "), album_title);
@@ -285,6 +287,8 @@ impl Album {
             4 => "7", // Compilation
             5 => "8", // Sampler
             6 => "9", // Single
+            7 => "10", // Demo
+            8 => "11", // Live album
             _ => unreachable!(),
         };
 

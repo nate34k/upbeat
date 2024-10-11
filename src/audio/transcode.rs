@@ -30,14 +30,14 @@ pub async fn transcode_album(
         ),
         &Version::MP3320 => album_folder.parent().unwrap().join(
             format!("{}", album_name)
-                .replace("FLAC 24bit", "MP3 320 16bit")
-                .replace("FLAC 16bit", "MP3 320 16bit")
+                .replace("FLAC 24bit", "MP3 320")
+                .replace("FLAC 16bit", "MP3 320")
                 .replace("48kHz", "44.1kHz"),
         ),
         &Version::MP3V0 => album_folder.parent().unwrap().join(
             format!("{}", album_name)
-                .replace("FLAC 24bit", "MP3 V0 16bit")
-                .replace("FLAC 16bit", "MP3 V0 16bit")
+                .replace("FLAC 24bit", "MP3 V0")
+                .replace("FLAC 16bit", "MP3 V0")
                 .replace("48kHz", "44.1kHz"),
         ),
         _ => unreachable!(),
@@ -88,8 +88,6 @@ pub async fn transcode_album(
                     );
                 }
             } else if version != &Version::FLAC16 {
-                // Use 16 bit FLAC as source for MP3 transcodes
-                // Find the corresponding 16-bit FLAC file
                 let source_file = album_folder.join(
                     path.file_name()
                         .unwrap()
@@ -98,8 +96,6 @@ pub async fn transcode_album(
                         .replace("24bit", "16bit")
                         .replace("48kHz", "44.1kHz"),
                 );
-
-                println!("Using {:?} as source for {}", source_file, version);
 
                 let output_file = output_folder
                     .join(path.file_name().unwrap())
