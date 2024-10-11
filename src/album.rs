@@ -421,7 +421,7 @@ impl Album {
                             s if s.contains("youtube.com") => Some(("YouTube", s)),
                             s if s.contains("bandcamp.com") => Some(("Bandcamp", s)),
                             s if s.contains("discogs.com") => Some(("Discogs", s)),
-                            s if s.contains("qobuz.com") => Some(("Qobuz", s)),
+                            s if s.contains("play.qobuz.com") => Some(("Qobuz", s)),
                             _ => None,
                         };
 
