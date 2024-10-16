@@ -116,4 +116,20 @@ impl OpsAPI {
             }
         }
     }
+
+    pub async fn get_transcode_candidates(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let url = format!("{}/torrents.php?userid=32574&type=seeding", self.base_url);
+
+        let response = self.client.get(&url).send().await?;
+
+        if response.status().is_success() {
+            let body = response.text().await?;
+            println!("{}", body);
+            Ok(())
+        } else {
+            let error_text = response.text().await?;
+            println!("Failed to get transcode candidates: {}", error_text);
+            Err(error_text.into())
+        }
+    }
 }

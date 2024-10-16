@@ -271,7 +271,14 @@ impl Album {
             "Single",
             "Demo",
             "Live album",
+            "Split",
+            "Remix",
+            "Bootleg",
+            "Interview",
+            "Mixtape",
+            "DJ Mix",
             "Concert recording",
+            "Unknown",
         ];
 
         println!("Select release type for {} - {}", artists.join(", "), album_title);
@@ -290,7 +297,14 @@ impl Album {
             6 => "9", // Single
             7 => "10", // Demo
             8 => "11", // Live album
-            9 => "18", // Concert recording
+            9 => "12", // Split
+            10 => "13", // Remix
+            11 => "14", // Bootleg
+            12 => "15", // Interview
+            13 => "16", // Mixtape
+            14 => "17", // DJ Mix
+            15 => "18", // Concert recording
+            16 => "21", // Unknown
             _ => unreachable!(),
         };
 

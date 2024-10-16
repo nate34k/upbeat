@@ -5,6 +5,10 @@ use crate::audio::transcode::*;
 use crate::config::AppConfig;
 use crate::torrent::create_or_verify_torrent;
 use album::Albums;
+use api::ops;
+use clap::arg;
+use clap::command;
+use clap::Parser;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,15 +26,33 @@ mod util;
 
 // TODO: Add clap arg for forcing a dry run
 
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Name of the person to greet
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
+    /// Number of times to greet
+    #[arg(long, default_value_t = false)]
+    fill_missing: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::new()?;
+    let args = Args::parse();
 
     // Check if tools are installed
     util::check_tools_installed().await?;
 
     let ops_api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
     let imgbb_api = ImgbbAPI::new(&config.imgbb_key);
+
+    if args.fill_missing {
+        ops_api.get_transcode_candidates().await?;
+        return Ok(());   
+    }
 
     let mut albums: Albums = Albums::new();
     albums.scan_directory(&config.directory).await?;
