@@ -26,18 +26,21 @@ pub async fn transcode_album(
             format!("{}", album_name)
                 .replace("FLAC 24bit", "FLAC 16bit")
                 .replace("FLAC 16bit", "FLAC 16bit") // No change needed
+                .replace("96kHz", "44.1kHz")
                 .replace("48kHz", "44.1kHz"),
         ),
         &Version::MP3320 => album_folder.parent().unwrap().join(
             format!("{}", album_name)
                 .replace("FLAC 24bit", "MP3 320")
                 .replace("FLAC 16bit", "MP3 320")
+                .replace("96kHz", "44.1kHz")
                 .replace("48kHz", "44.1kHz"),
         ),
         &Version::MP3V0 => album_folder.parent().unwrap().join(
             format!("{}", album_name)
                 .replace("FLAC 24bit", "MP3 V0")
                 .replace("FLAC 16bit", "MP3 V0")
+                .replace("96kHz", "44.1kHz")
                 .replace("48kHz", "44.1kHz"),
         ),
         _ => unreachable!(),

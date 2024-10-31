@@ -16,6 +16,7 @@ use symphonia::core::{
     meta::{MetadataOptions, StandardTagKey},
     probe::Hint,
 };
+use tokio::process::Command;
 
 use crate::genre_mapping::map_genre_to_ops_tag;
 
@@ -317,6 +318,9 @@ impl Album {
             .as_ref()
             .and_then(|path| self.get_buf_from_path(Path::new(path)));
 
+        // Check for MD5 checksums with "flac -t *.flac"
+        verify_flac_files(album_folder.to_path_buf()).await;
+
         Ok(Album {
             artist: artists.join(", "),
             album: album_title,
@@ -471,5 +475,54 @@ impl Album {
     fn get_buf_from_path(&self, path: &Path) -> Option<Vec<u8>> {
         let img_data = fs::read(path).ok()?;
         Some(img_data)
+    }
+}
+
+async fn verify_flac_files(album_folder: PathBuf) {
+    // Define the wildcard path for FLAC files
+    let flac_path = album_folder.join("*.flac");
+    println!("Verifying FLAC files with flac -t: {}", flac_path.to_string_lossy());
+
+    // Execute the command to check FLAC files
+    let flac_test_output = Command::new("flac")
+        .arg("-t")             // Check the integrity of the files
+        .arg(flac_path.clone())       // Pass the wildcard path directly
+        .output()
+        .await
+        .expect("Failed to run flac, is it installed?");
+
+    // Check the output status of the command
+    if !flac_test_output.status.success() {
+        // Print any errors from the command
+        println!("{}", String::from_utf8_lossy(&flac_test_output.stderr));
+        eprintln!("Failed to verify FLAC files with flac -t");
+        println!("Check the output above for errors.");
+    } else {
+        // Print the success output
+        println!("{}", String::from_utf8_lossy(&flac_test_output.stdout));
+
+        // Check for warnings regarding MD5 checksums in stderr
+        let stderr_output = String::from_utf8_lossy(&flac_test_output.stderr);
+        if stderr_output.contains("WARNING, cannot check MD5 signature since it was unset in the STREAMINFO") {
+            println!("MD5 checksums are not set. Attempting to set them...");
+
+            // Set MD5 checksums for the FLAC files
+            let flac_f8_output = Command::new("flac")
+                .arg("-f8")                          // Force writing MD5 checksums
+                .arg(flac_path) // Adjusted path
+                .output()
+                .await
+                .expect("Failed to run flac, is it installed?");
+
+            // Check the output status of the checksum setting command
+            if !flac_f8_output.status.success() {
+                // Print any errors from the command
+                println!("{}", String::from_utf8_lossy(&flac_f8_output.stderr));
+                eprintln!("Failed to set MD5 checksums with flac -f8");
+                println!("Check the output above for errors.");
+            } else {
+                println!("MD5 checksums set successfully.");
+            }
+        }
     }
 }
