@@ -11,11 +11,14 @@ pub struct AppConfig {
     pub torrent_host: String,
     pub torrent_api_key: String,
     pub torrent_passkey: String,
-    pub imgbb_key: String,
+    pub imgbb_key: Option<String>,
+    pub ptpimg_key: Option<String>,
+    pub transcode_16bit_flac: bool,
     pub transcode_320: bool,
     pub transcode_v0: bool,
     pub dry_run: bool,
-    pub skip_flac_upload: bool,
+    pub skip_flac16_upload: bool,
+    pub skip_flac24_upload: bool,
 }
 
 impl AppConfig {
@@ -35,11 +38,14 @@ impl AppConfig {
                 torrent_host: "OPS".to_string(),
                 torrent_api_key: "your_torrent_api_key".to_string(),
                 torrent_passkey: "your_torrent_passkey".to_string(),
-                imgbb_key: "your_imgbb_api_key".to_string(),
+                imgbb_key: None,
+                ptpimg_key: None,
+                transcode_16bit_flac: true,
                 transcode_320: true,
                 transcode_v0: true,
                 dry_run: true,
-                skip_flac_upload: false,
+                skip_flac16_upload: false,
+                skip_flac24_upload: false,
             };
 
             let toml = toml::to_string_pretty(&default_config)

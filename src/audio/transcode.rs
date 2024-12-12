@@ -55,8 +55,8 @@ pub async fn transcode_album(
     }
 
     println!(
-        "Creating transcoded {} folder: {:?}",
-        version, output_folder
+        "Creating transcode: {}. Output folder: {}",
+        version, output_folder.file_name().unwrap().to_string_lossy()
     );
     fs::create_dir(&output_folder)?;
 
@@ -167,8 +167,8 @@ pub async fn transcode_album(
     }
 
     println!(
-        "Transcoding to {} completed in {:?}",
-        version, output_folder
+        "Transcoding to {} completed successfully. Output folder: {}\n",
+        version, output_folder.file_name().unwrap().to_string_lossy()
     );
     Ok(output_folder)
 }

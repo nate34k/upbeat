@@ -1,8 +1,6 @@
 use core::fmt;
 use std::{
-    fmt::{Display, Formatter},
-    fs,
-    path::{Path, PathBuf},
+    fmt::{Display, Formatter}, fs::{self}, path::{Path, PathBuf}, process::Command
 };
 
 use dialoguer::Select;
@@ -16,7 +14,6 @@ use symphonia::core::{
     meta::{MetadataOptions, StandardTagKey},
     probe::Hint,
 };
-use tokio::process::Command;
 
 use crate::genre_mapping::map_genre_to_ops_tag;
 
@@ -82,6 +79,7 @@ pub struct Album {
     pub album: String,
     pub year: i32,
     pub record_label: Option<String>,
+    pub catalog_number: Option<String>,
     pub media: String,
     pub format: String,
     pub version: Version,
@@ -92,9 +90,10 @@ pub struct Album {
     pub description: String,
     pub release_type: String,
     pub path: PathBuf,
-    pub cover_image_path: Option<String>,
+    pub cover_image_path: Option<PathBuf>,
     pub cover_image_buf: Option<Vec<u8>>,
     pub cover_image_url: Option<String>,
+    pub barcode: Option<String>,
 }
 
 impl Album {
@@ -104,6 +103,7 @@ impl Album {
             album: "None".to_string(),
             year: 0,
             record_label: None,
+            catalog_number: None,
             media: "None".to_string(),
             format: "None".to_string(),
             version: Version::FLAC24,
@@ -117,6 +117,7 @@ impl Album {
             cover_image_path: None,
             cover_image_buf: None,
             cover_image_url: None,
+            barcode: None,
         }
     }
 
@@ -157,8 +158,10 @@ impl Album {
         let mut album_title = String::new();
         let mut year = None;
         let mut record_label = None;
+        let mut catalog_number = None;
         let mut genres = String::new();
         let mut musicbrainz_id = String::new();
+        let mut barcode = None;
 
         if let Some(metadata) = metadata.current() {
             for tag in metadata.tags() {
@@ -190,6 +193,14 @@ impl Album {
                         musicbrainz_id = tag.value.to_string()
                     }
                     _ => {}
+                }
+
+                if tag.key == "CATALOGNUMBER" {
+                    catalog_number = Some(tag.value.to_string());
+                }
+
+                if tag.key == "BARCODE" {
+                    barcode = Some(tag.value.to_string());
                 }
             }
         }
@@ -282,9 +293,17 @@ impl Album {
             "Unknown",
         ];
 
+        // Set a default value based on the number of tracks, 1-3 for singles, 4-6 for EPs, 7+ for albums
+        let default_release = match audio_files.len() {
+            1..=3 => 6, // Single
+            4..=6 => 2, // EP
+            _ => 0,     // Album
+        };
+
         println!("Select release type for {} - {}", artists.join(", "), album_title);
         let release_type = Select::new()
             .with_prompt("Select release type")
+            .default(default_release)
             .items(&release_type_choices)
             .interact()?;
 
@@ -326,6 +345,7 @@ impl Album {
             album: album_title,
             year: year.unwrap(),
             record_label,
+            catalog_number,
             media: "WEB".to_string(),
             format: "FLAC".to_string(),
             version,
@@ -339,6 +359,7 @@ impl Album {
             cover_image_path,
             cover_image_buf,
             cover_image_url: None,
+            barcode,
         })
     }
 
@@ -463,10 +484,10 @@ impl Album {
         Ok(description)
     }
 
-    pub fn get_cover_image_path(&self, album_folder: &Path) -> Option<String> {
+    pub fn get_cover_image_path(&self, album_folder: &Path) -> Option<PathBuf> {
         let cover_image_path = album_folder.join("cover.jpg");
         if cover_image_path.exists() {
-            Some(cover_image_path.to_string_lossy().to_string())
+            Some(cover_image_path)
         } else {
             None
         }
@@ -479,49 +500,72 @@ impl Album {
 }
 
 async fn verify_flac_files(album_folder: PathBuf) {
-    // Define the wildcard path for FLAC files
-    let flac_path = album_folder.join("*.flac");
-    println!("Verifying FLAC files with flac -t: {}", flac_path.to_string_lossy());
-
-    // Execute the command to check FLAC files
-    let flac_test_output = Command::new("flac")
-        .arg("-t")             // Check the integrity of the files
-        .arg(flac_path.clone())       // Pass the wildcard path directly
-        .output()
-        .await
-        .expect("Failed to run flac, is it installed?");
-
-    // Check the output status of the command
-    if !flac_test_output.status.success() {
-        // Print any errors from the command
-        println!("{}", String::from_utf8_lossy(&flac_test_output.stderr));
-        eprintln!("Failed to verify FLAC files with flac -t");
-        println!("Check the output above for errors.");
-    } else {
-        // Print the success output
-        println!("{}", String::from_utf8_lossy(&flac_test_output.stdout));
-
-        // Check for warnings regarding MD5 checksums in stderr
-        let stderr_output = String::from_utf8_lossy(&flac_test_output.stderr);
-        if stderr_output.contains("WARNING, cannot check MD5 signature since it was unset in the STREAMINFO") {
-            println!("MD5 checksums are not set. Attempting to set them...");
-
-            // Set MD5 checksums for the FLAC files
-            let flac_f8_output = Command::new("flac")
-                .arg("-f8")                          // Force writing MD5 checksums
-                .arg(flac_path) // Adjusted path
-                .output()
-                .await
-                .expect("Failed to run flac, is it installed?");
-
-            // Check the output status of the checksum setting command
-            if !flac_f8_output.status.success() {
-                // Print any errors from the command
-                println!("{}", String::from_utf8_lossy(&flac_f8_output.stderr));
-                eprintln!("Failed to set MD5 checksums with flac -f8");
-                println!("Check the output above for errors.");
+    // Get vec of flacs in the album folder
+    let flac_vec = fs::read_dir(album_folder)
+        .expect("Failed to read album folder")
+        .filter_map(|entry| {
+            let entry = entry.expect("Failed to read entry");
+            let path = entry.path();
+            if path.is_file() && path.extension().map_or(false, |ext| ext == "flac") {
+                Some(path)
             } else {
-                println!("MD5 checksums set successfully.");
+                None
+            }
+        })
+        .collect::<Vec<PathBuf>>();
+
+    for flac_path in flac_vec.iter() {
+        // Print the path (only the top level) of the FLAC file
+        println!("Verifying FLAC file: {} ", flac_path.file_name().unwrap().to_str().unwrap());
+
+        // Execute the command to check FLAC files
+        let flac_test_output = Command::new("flac")
+            .arg("-t")             // Check the integrity of the files
+            .arg(flac_path.clone())       // Pass the wildcard path directly
+            .output()
+            .expect("Failed to run flac, is it installed?");
+
+        // Check the output status of the command
+        if !flac_test_output.status.success() {
+            // Print any errors from the command
+            println!("{}", String::from_utf8_lossy(&flac_test_output.stderr));
+            eprintln!("Failed to verify FLAC files");
+            println!("Check the output above for errors.");
+        } else {
+            // Print the success output
+            println!("{}", String::from_utf8_lossy(&flac_test_output.stdout));
+
+            // Check for warnings regarding MD5 checksums in stderr
+            let stderr_output = String::from_utf8_lossy(&flac_test_output.stderr);
+            if stderr_output.contains("WARNING, cannot check MD5 signature since it was unset in the STREAMINFO") {
+                println!("MD5 checksums are not set. Attempting to set them...");
+
+                // Set MD5 checksums for the FLAC files
+                let _flac_f8_output = Command::new("flac")
+                    .arg("-f8")                          // Force writing MD5 checksums
+                    .arg(flac_path.clone()) // Adjusted path
+                    .output()
+                    .expect("Failed to run flac, is it installed?");
+
+                println!("MD5 checksums set for file: {}", flac_path.file_name().unwrap().to_str().unwrap());
+                
+                // Recheck the FLAC files
+                let flac_test_output = Command::new("flac")
+                    .arg("-t")             // Check the integrity of the files
+                    .arg(flac_path.clone())       // Pass the wildcard path directly
+                    .output()
+                    .expect("Failed to run flac, is it installed?");
+
+                // Check the output status of the command
+                if !flac_test_output.status.success() {
+                    // Print any errors from the command
+                    println!("{}", String::from_utf8_lossy(&flac_test_output.stderr));
+                    eprintln!("Failed to verify FLAC files with flac -t");
+                    println!("Check the output above for errors.");
+                } else {
+                    // Print the success output
+                    println!("{}", String::from_utf8_lossy(&flac_test_output.stdout));
+                }
             }
         }
     }

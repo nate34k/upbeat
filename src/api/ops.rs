@@ -60,6 +60,13 @@ impl OpsAPI {
             ("remaster_year", album_info.year.to_string()),
         ];
 
+        // Add catalog number or barcode for web release if no catalog number is present
+        if album_info.catalog_number.is_some() {
+            form_data.push(("remaster_catalogue_number", album_info.catalog_number.clone().unwrap()));
+        } else if album_info.barcode.is_some() {
+            form_data.push(("remaster_catalogue_number", album_info.barcode.clone().unwrap()));
+        }
+
         // Add artists and importance
         for artist in artists {
             form_data.push(("artists[]", artist.to_string()));
@@ -106,14 +113,25 @@ impl OpsAPI {
                 .send()
                 .await?;
 
-            if response.status().is_success() {
-                println!("Torrent uploaded successfully");
+            let status = response.status();
+            
+            let json = response.json::<serde_json::Value>().await?;
+            
+            if status.is_success() {
+
+                let group_id = json["response"]["groupId"].as_i64().unwrap_or(0).to_string();
+                let torrent_id = json["response"]["torrentId"].as_i64().unwrap_or(0).to_string();
+
+                let url = format!("https://orpheus.network/torrents.php?id={group_id}&torrentid={torrent_id}#{torrent_id}");
+
+                println!("Torrent uploaded successfully: {}\n", url);
                 Ok(())
             } else {
-                let error_text = response.text().await?;
+                let error_text = json;
                 println!("Failed to upload torrent: {}", error_text);
-                Err(error_text.into())
+                Err(error_text.to_string().into())
             }
+
         }
     }
 

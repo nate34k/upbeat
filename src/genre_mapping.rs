@@ -4,6 +4,7 @@ use std::collections::HashMap;
 lazy_static! {
     static ref GENRE_MAP: HashMap<&'static str, &'static str> = {
         let mut m = HashMap::new();
+        // Direct mappings from MusicBrainz genres to OPS/RED genres
         m.insert("a cappella", "a.cappella");
         m.insert("alternative country", "alternative.country");
         m.insert("acid house", "acid.house");
@@ -172,6 +173,10 @@ lazy_static! {
         m.insert("uk garage", "uk.garage");
         m.insert("vaporwave", "vaporwave");
         m.insert("vocal jazz", "vocal.jazz");
+
+        // Additional mappings
+        m.insert("electronica", "electronic"); // electronica is a subgenre of electronic
+
         m
     };
 }

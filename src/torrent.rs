@@ -2,8 +2,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    thread,
-    time::Duration,
 };
 
 use crate::config::AppConfig;
@@ -17,52 +15,44 @@ fn create_torrent(
     let torrent_name = format!("{}.torrent", album_name);
     let torrent_path = output_dir.join(&torrent_name);
 
-    for attempt in 1..=3 {
-        println!("Attempt {} to create torrent file", attempt);
-
-        // Check if the torrent file already exists
-        if torrent_path.exists() {
-            println!("Torrent file already exists. Removing it before creating a new one.");
-            fs::remove_file(&torrent_path)?;
-        }
-
-        let announce_url = match config.torrent_host.as_str() {
-            "OPS" => format!("https://home.opsfet.ch/{}/announce", config.torrent_passkey),
-            "RED" => format!("https://redacted.ch/{}/announce", config.torrent_passkey),
-            _ => return Err("Invalid site specified")?,
-        };
-
-        let output = Command::new("imdl")
-            .arg("torrent")
-            .arg("create")
-            .arg("--source")
-            .arg("OPS")
-            .arg("--private")
-            .arg("--announce")
-            .arg(&announce_url)
-            .arg("--output")
-            .arg(&torrent_path)
-            .arg(album_path)
-            .output()?;
-
-        if output.status.success() {
-            println!("Successfully created torrent file on attempt {}", attempt);
-            return Ok(torrent_path);
-        } else {
-            let error_message = String::from_utf8_lossy(&output.stderr);
-            eprintln!(
-                "Failed to create torrent on attempt {}: {}",
-                attempt, error_message
-            );
-
-            if attempt < 3 {
-                println!("Retrying in 5 seconds...");
-                thread::sleep(Duration::from_secs(5));
-            }
-        }
+    // Check if the torrent file already exists
+    if torrent_path.exists() {
+        println!("Torrent file already exists. Removing it before creating a new one.");
+        fs::remove_file(&torrent_path)?;
     }
 
-    Err("Failed to create torrent after 3 attempts".into())
+    let announce_url = match config.torrent_host.as_str() {
+        "OPS" => format!("https://home.opsfet.ch/{}/announce", config.torrent_passkey),
+        "RED" => format!("https://redacted.ch/{}/announce", config.torrent_passkey),
+        _ => return Err("Invalid site specified")?,
+    };
+
+    let output = Command::new("imdl")
+        .arg("torrent")
+        .arg("create")
+        .arg("--source")
+        .arg("OPS")
+        .arg("--private")
+        .arg("--announce")
+        .arg(&announce_url)
+        .arg("--output")
+        .arg(&torrent_path)
+        .arg(album_path)
+        .output()?;
+
+    if output.status.success() {
+        println!("Successfully created torrent file");
+        return Ok(torrent_path);
+    } else {
+        let error_message = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "Failed to create torrent file: {}",
+            error_message
+        );
+
+        return Err(error_message.into());
+    }
+
 }
 
 async fn verify_torrent_file(
@@ -101,10 +91,9 @@ pub async fn create_or_verify_torrent(
 
     if torrent_path.exists() {
         verify_torrent_file(album_folder, album_name).await?;
-        println!("Verified existing torrent file.");
+        println!("Verified existing torrent file.\n");
     } else {
         create_torrent(album_folder, output_dir, &config)?;
-        println!("Created new torrent file.");
     }
 
     Ok(torrent_path)

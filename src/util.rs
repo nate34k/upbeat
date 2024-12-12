@@ -1,4 +1,6 @@
-use tokio::process::Command;
+use std::path::PathBuf;
+
+use tokio::{fs, process::Command};
 
 pub async fn check_tools_installed() -> Result<(), Box<dyn std::error::Error>> {
     let mut tools_installed = true;
@@ -26,6 +28,46 @@ pub async fn check_tools_installed() -> Result<(), Box<dyn std::error::Error>> {
     if !tools_installed {
         return Err("Required tools not installed".into());
     }
+
+    Ok(())
+}
+
+pub async fn check_config_dir_permissions(dir: &PathBuf, dest: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    if !dir.exists() {
+        return Err(format!("Directory does not exist: {:?}", dir).into());
+    }
+
+    if !dir.is_dir() {
+        return Err(format!("Path is not a directory: {:?}", dir).into());
+    }
+
+    // Check if the directory is writable by trying to create a file
+    let test_file = dir.join("test");
+    let test_file_rename = dir.join("test_rename");
+    if test_file.exists() {
+        return Err(format!("File already exists: {:?}", test_file).into());
+    }
+    fs::write(&test_file, "test").await?;
+    fs::rename(&test_file, &test_file_rename).await?;
+    fs::remove_file(&test_file_rename).await?;
+
+    if !dest.exists() {
+        return Err(format!("Directory does not exist: {:?}", dest).into());
+    }
+
+    if !dest.is_dir() {
+        return Err(format!("Path is not a directory: {:?}", dest).into());
+    }
+
+    // Check if the directory is writable by trying to create a file
+    let test_file = dest.join("test");
+    let test_file_rename = dest.join("test_rename");
+    if test_file.exists() {
+        return Err(format!("File already exists: {:?}", test_file).into());
+    }
+    fs::write(&test_file, "test").await?;
+    fs::rename(&test_file, &test_file_rename).await?;
+    fs::remove_file(&test_file_rename).await?;
 
     Ok(())
 }

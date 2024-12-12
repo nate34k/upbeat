@@ -5,10 +5,12 @@ use crate::audio::transcode::*;
 use crate::config::AppConfig;
 use crate::torrent::create_or_verify_torrent;
 use album::Albums;
-use api::ops;
+use api::ptpimg::PTPImgAPI;
 use clap::arg;
 use clap::command;
 use clap::Parser;
+use dialoguer::Select;
+use image::cover;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +25,7 @@ mod file;
 mod genre_mapping;
 mod torrent;
 mod util;
+mod image;
 
 // TODO: Add clap arg for forcing a dry run
 
@@ -46,8 +49,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if tools are installed
     util::check_tools_installed().await?;
 
+    util::check_config_dir_permissions(&config.directory, &config.destination).await?;
+
     let ops_api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
-    let imgbb_api = ImgbbAPI::new(&config.imgbb_key);
+
+    // Verify at least one Image hosting service is configured
+    let (imgbb_api, ptpimg_api) = validate_image_hosting_config(&config).unwrap();
 
     if args.fill_missing {
         ops_api.get_transcode_candidates().await?;
@@ -66,6 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(new_path) => {
                 println!("Renamed album folder to: {:?}", new_path);
                 album.path = new_path;
+                album.cover_image_path = Some(album.path.join("cover.jpg"));
             }
             Err(e) => {
                 eprintln!("Error renaming folder: {}. Skipping this album.", e);
@@ -85,18 +93,108 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
+        // Download cover image from Apple Music if barcode is available
+        let mut cover_art = cover::CoverArt::new();
+        if album.barcode.is_some() {
+            cover_art.fetch_hires_cover_art_url(&album).await?;
+            cover_art.set_path(album.cover_image_path.clone().unwrap());
+        }
+
+        // Upload cover image
         if !config.dry_run {
-            // Upload cover image once for all versions
-            album.cover_image_url = match imgbb_api
-                .upload(&album.cover_image_buf.clone().unwrap())
-                .await
-            {
-                Ok(url) => Some(url),
-                Err(e) => {
-                    eprintln!("Error uploading cover image: {}. Skipping this album.", e);
-                    continue;
+            // If both APIs are configured, let the user choose which one to use
+            if imgbb_api.is_some() && ptpimg_api.is_some() {
+                let selection = Select::new()
+                    .with_prompt("Choose an image hosting service")
+                    .item("PTPImg")
+                    .item("Imgbb")
+                    .item("Skip")
+                    .default(0)
+                    .interact()?;
+
+                match selection {
+                    0 => {
+                        let local_or_hi_res = Select::new()
+                            .with_prompt("Upload local or hi-res cover image? The hi-res image will be retrieved from a1.mzstatic.com.")
+                            .item("Local")
+                            .item("Hi-res")
+                            .default(0)
+                            .interact()?;
+                        match local_or_hi_res {
+                            0 => {
+                                album.cover_image_url = match ptpimg_api.as_ref().unwrap()
+                                    .upload_file(&album.cover_image_path.clone().unwrap())
+                                    .await
+                                {
+                                    Ok(url) => Some(url.first().unwrap().to_string()),
+                                    Err(e) => {
+                                        eprintln!("Error uploading cover image to PTPImg: {}. Skipping this album.", e);
+                                        continue;
+                                    }
+                                };
+                            }
+                            1 => {
+                                let mut urls = Vec::new();
+                                urls.push(cover_art.hi_res_url.clone().unwrap());
+                                album.cover_image_url = match ptpimg_api.as_ref().unwrap()
+                                    .upload_urls(urls)
+                                    .await
+                                {
+                                    Ok(url) => Some(url.first().unwrap().to_string()),
+                                    Err(e) => {
+                                        eprintln!("Error uploading cover image to PTPImg: {}. Skipping this album.", e);
+                                        continue;
+                                    }
+                                };
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    1 => {
+                        album.cover_image_url = match imgbb_api.as_ref().unwrap()
+                            .upload(&album.cover_image_buf.clone().unwrap())
+                            .await
+                        {
+                            Ok(url) => Some(url),
+                            Err(e) => {
+                                eprintln!("Error uploading cover image: {}. Skipping this album.", e);
+                                continue;
+                            }
+                        };
+                    }
+                    2 => {
+                        println!("Skipping cover image upload\n");
+                    }
+                    _ => unreachable!(),
                 }
-            };
+            } else {
+                // If only one API is configured, use that one
+                if let Some(imgbb_api) = &imgbb_api {
+                    album.cover_image_url = match imgbb_api
+                        .upload(&album.cover_image_buf.clone().unwrap())
+                        .await
+                    {
+                        Ok(url) => Some(url),
+                        Err(e) => {
+                            eprintln!("Error uploading cover image: {}. Skipping this album.", e);
+                            continue;
+                        }
+                    };
+                }
+
+                if let Some(ptpimg_api) = &ptpimg_api {
+                    album.cover_image_url = match ptpimg_api
+                        .upload_file(&album.cover_image_path.clone().unwrap())
+                        .await
+                    {
+                        Ok(url) => Some(url.first().unwrap().to_string()),
+                        Err(e) => {
+                            eprintln!("Error uploading cover image to PTPImg: {}. Skipping this album.", e);
+                            continue;
+                        }
+                    };
+                }
+            }
         }
 
         let mut versions_to_process: Vec<(album::Version, PathBuf)> = vec![];
@@ -115,10 +213,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if flac_bit_depth == 24 {
             versions_to_process.push((Version::FLAC24, album.path.clone()));
 
-            // Transcode to 16-bit FLAC
-            let flac16_folder = transcode_album(&album.path, &Version::FLAC16).await?;
+            // Transcode to 16-bit FLAC if requested
+            if config.transcode_16bit_flac {
+                let flac16_folder = transcode_album(&album.path, &Version::FLAC16).await?;
+                versions_to_process.push((Version::FLAC16, flac16_folder));
+            }
 
-            versions_to_process.push((Version::FLAC16, flac16_folder));
         } else {
             versions_to_process.push((Version::FLAC16, album.path.clone()));
         }
@@ -174,11 +274,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
-            if config.skip_flac_upload && (version == Version::FLAC24 || version == Version::FLAC16)
+            if config.skip_flac16_upload && (version == Version::FLAC16)
             {
-                println!("Skipping flac upload");
+                println!("Skipping flac 16bit upload");
+                continue;
+            } else if config.skip_flac24_upload && (version == Version::FLAC24)
+            {
+                println!("Skipping flac 24bit upload");
                 continue;
             }
+
             // Upload torrent
             if let Err(e) = ops_api
                 .upload_torrent(&torrent_file, album.clone(), config.dry_run)
@@ -188,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            println!("Successfully processed {} version", version);
+            println!("Successfully processed {} version\n", version);
 
             // Move files if not a dry run
             if !config.dry_run {
@@ -214,11 +319,18 @@ async fn move_processed_files(
     let dest_album_path = destination.join(album_folder.file_name().unwrap());
     let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
 
-    move_file_with_retry(album_folder, &dest_album_path, 5, Duration::from_secs(1)).await?;
-    move_file_with_retry(torrent_file, &dest_torrent_path, 5, Duration::from_secs(1)).await?;
-
-    println!("Moved album to: {:?}", dest_album_path);
-    println!("Moved torrent to: {:?}", dest_torrent_path);
+    match move_or_copy_dir(album_folder, &dest_album_path, Duration::from_secs(1)).await {
+        Ok(_) => (),
+        Err(e) => {
+            eprintln!("Error moving album: {}.", e);
+        }
+    }
+    match move_or_copy_dir(torrent_file, &dest_torrent_path, Duration::from_secs(1)).await {
+        Ok(_) => (),
+        Err(e) => {
+            eprintln!("Error moving torrent: {}.", e);
+        }
+    }
 
     Ok(())
 }
@@ -293,32 +405,28 @@ fn find_unexpected_files(
         .collect()
 }
 
-async fn move_file_with_retry(
+async fn move_or_copy_dir(
     src: &Path,
     dst: &Path,
-    max_retries: u32,
     delay: Duration,
 ) -> std::io::Result<()> {
-    for attempt in 1..=max_retries {
-        match fs::rename(src, dst) {
-            Ok(_) => {
-                println!("Moved file to destination: {:?}", dst);
-                return Ok(());
-            }
-            Err(e) if attempt < max_retries => {
-                eprintln!(
-                    "Error moving file (attempt {}): {}. Retrying...",
-                    attempt, e
-                );
-                tokio::time::sleep(delay).await;
-            }
-            Err(e) => return Err(e),
+    // For now we always copy, as moving can fail if the destination is on a different filesystem
+
+    tokio::time::sleep(delay).await;
+
+    match copy_dir::copy_dir(src, dst) {
+        Ok(_) => {
+            println!("Copied file(s) to destination: {:?}\n", dst);
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!(
+                "Error copying file: {}.",
+                e
+            );
+            return Err(e);
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "Failed to move file after maximum retries",
-    ))
 }
 
 fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -408,4 +516,25 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
     }
 
     Ok(())
+}
+
+fn validate_image_hosting_config(config: &AppConfig) -> Option<(Option<ImgbbAPI>, Option<PTPImgAPI>)> {
+    // Check if at least one key is set
+    if config.imgbb_key.is_none() && config.ptpimg_key.is_none() {
+        eprintln!("Error: At least one image hosting service must be configured.");
+        std::process::exit(1);
+    }
+
+    // Create APIs based on available keys
+    let imgbb_api = config.imgbb_key.as_ref().map(|key| {
+        println!("Using Imgbb API");
+        ImgbbAPI::new(key)
+    });
+
+    let ptpimg_api = config.ptpimg_key.as_ref().map(|key| {
+        println!("Using PTPImg API");
+        PTPImgAPI::new(key)
+    });
+
+    Some((imgbb_api, ptpimg_api))
 }
