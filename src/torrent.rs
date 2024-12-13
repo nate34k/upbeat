@@ -6,95 +6,138 @@ use std::{
 
 use crate::config::AppConfig;
 
-fn create_torrent(
-    album_path: &Path,
-    output_dir: &Path,
-    config: &AppConfig,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let album_name = album_path.file_name().unwrap().to_str().unwrap();
-    let torrent_name = format!("{}.torrent", album_name);
-    let torrent_path = output_dir.join(&torrent_name);
-
-    // Check if the torrent file already exists
-    if torrent_path.exists() {
-        println!("Torrent file already exists. Removing it before creating a new one.");
-        fs::remove_file(&torrent_path)?;
-    }
-
-    let announce_url = match config.torrent_host.as_str() {
-        "OPS" => format!("https://home.opsfet.ch/{}/announce", config.torrent_passkey),
-        "RED" => format!("https://redacted.ch/{}/announce", config.torrent_passkey),
-        _ => return Err("Invalid site specified")?,
-    };
-
-    let output = Command::new("imdl")
-        .arg("torrent")
-        .arg("create")
-        .arg("--source")
-        .arg("OPS")
-        .arg("--private")
-        .arg("--announce")
-        .arg(&announce_url)
-        .arg("--output")
-        .arg(&torrent_path)
-        .arg(album_path)
-        .output()?;
-
-    if output.status.success() {
-        println!("Successfully created torrent file");
-        return Ok(torrent_path);
-    } else {
-        let error_message = String::from_utf8_lossy(&output.stderr);
-        eprintln!(
-            "Failed to create torrent file: {}",
-            error_message
-        );
-
-        return Err(error_message.into());
-    }
-
+pub enum Source {
+    OPS,
+    RED,
+    Both,
 }
 
-async fn verify_torrent_file(
-    album_folder: &Path,
-    album_name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let torrent_name = format!("{}.torrent", album_name);
-    // Pop one level up
-    let torrent_path = album_folder.parent().unwrap().join(&torrent_name);
-
-    let output = Command::new("imdl")
-        .arg("torrent")
-        .arg("verify")
-        .arg(torrent_path)
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "Failed to verify torrent: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-
-    Ok(())
+#[derive(Debug)]
+struct AnnounceInfo {
+    url: String,
+    source: &'static str,
 }
 
-pub async fn create_or_verify_torrent(
-    album_folder: &Path,
-    output_dir: &Path,
-    config: &AppConfig,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let album_name = album_folder.file_name().unwrap().to_str().unwrap();
-    let torrent_name = format!("{}.torrent", album_name);
-    let torrent_path = output_dir.join(&torrent_name);
+pub struct Torrent {
+    album_path: PathBuf,
+    source: Source,
+    config: AppConfig,
+}
 
-    if torrent_path.exists() {
-        verify_torrent_file(album_folder, album_name).await?;
-        println!("Verified existing torrent file.\n");
-    } else {
-        create_torrent(album_folder, output_dir, &config)?;
+impl Torrent {
+    pub fn new(album_path: PathBuf, source: Source, config: AppConfig) -> Self {
+        Self {
+            album_path,
+            source,
+            config,
+        }
     }
 
-    Ok(torrent_path)
+    fn get_announce_urls(&self) -> Vec<AnnounceInfo> {
+        let ops_url = format!("https://home.opsfet.ch/{}/announce", self.config.ops_passkey);
+        let red_url = format!("https://flacsfor.me/{}/announce", self.config.red_passkey);
+
+        match self.source {
+            Source::OPS => vec![AnnounceInfo {
+                url: ops_url,
+                source: "OPS",
+            }],
+            Source::RED => vec![AnnounceInfo {
+                url: red_url,
+                source: "RED",
+            }],
+            Source::Both => vec![
+                AnnounceInfo {
+                    url: ops_url,
+                    source: "OPS",
+                },
+                AnnounceInfo {
+                    url: red_url,
+                    source: "RED",
+                },
+            ],
+        }
+    }
+
+    pub fn create(&self) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let album_name = self.album_path.file_name().unwrap().to_str().unwrap();
+        let mut created_torrents = Vec::new();
+
+        for announce_info in self.get_announce_urls() {
+            let torrent_name = format!("{}_{}.torrent", album_name, announce_info.source.to_uppercase());
+            let torrent_path = self.album_path.parent().unwrap().join(&torrent_name);
+
+            if torrent_path.exists() {
+                println!("Removing existing torrent file for {}", announce_info.source);
+                fs::remove_file(&torrent_path)?;
+            }
+
+            let output = Command::new("imdl")
+                .arg("torrent")
+                .arg("create")
+                .arg("--source")
+                .arg(announce_info.source)
+                .arg("--private")
+                .arg("--announce")
+                .arg(&announce_info.url)
+                .arg("--output")
+                .arg(&torrent_path)
+                .arg(&self.album_path)
+                .output()?;
+
+            if output.status.success() {
+                println!("Successfully created torrent file for {}", announce_info.source);
+                created_torrents.push(torrent_path);
+            } else {
+                let error_message = String::from_utf8_lossy(&output.stderr);
+                eprintln!(
+                    "Failed to create torrent file for {}: {}",
+                    announce_info.source, error_message
+                );
+                return Err(error_message.into());
+            }
+        }
+
+        Ok(created_torrents)
+    }
+
+    pub async fn verify(&self, torrent_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let output = Command::new("imdl")
+            .arg("torrent")
+            .arg("verify")
+            .arg(torrent_path)
+            .output()?;
+
+        if !output.status.success() {
+            return Err(format!(
+                "Failed to verify torrent: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+
+        Ok(())
+    }
+
+    pub async fn create_or_verify(&self) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let album_name = self.album_path.file_name().unwrap().to_str().unwrap();
+        let mut verified_torrents = Vec::new();
+
+        for announce_info in self.get_announce_urls() {
+            let torrent_name = format!("{}_{}.torrent", album_name, announce_info.source.to_lowercase());
+            let torrent_path = self.album_path.parent().unwrap().join(&torrent_name);
+
+            if torrent_path.exists() {
+                self.verify(&torrent_path).await?;
+                println!("Verified existing torrent file for {}.\n", announce_info.source);
+                verified_torrents.push(torrent_path);
+            }
+        }
+
+        if verified_torrents.is_empty() {
+            return self.create();
+        }
+
+        Ok(verified_torrents)
+    }
 }

@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AppConfig {
     pub directory: PathBuf,
     pub destination: PathBuf,
-    pub torrent_host: String,
-    pub torrent_api_key: String,
-    pub torrent_passkey: String,
+    pub ops_api_key: String,
+    pub ops_passkey: String,
+    pub red_api_key: String,
+    pub red_passkey: String,
     pub imgbb_key: Option<String>,
     pub ptpimg_key: Option<String>,
     pub transcode_16bit_flac: bool,
@@ -35,9 +36,10 @@ impl AppConfig {
             let default_config = AppConfig {
                 directory: PathBuf::from("/path/to/your/album/directory"),
                 destination: PathBuf::from("/path/to/destination/directory"),
-                torrent_host: "OPS".to_string(),
-                torrent_api_key: "your_torrent_api_key".to_string(),
-                torrent_passkey: "your_torrent_passkey".to_string(),
+                ops_api_key: "your_torrent_api_key".to_string(),
+                ops_passkey: "your_torrent_passkey".to_string(),
+                red_api_key: "your_torrent_api_key".to_string(),
+                red_passkey: "your_torrent_passkey".to_string(),
                 imgbb_key: None,
                 ptpimg_key: None,
                 transcode_16bit_flac: true,
@@ -58,6 +60,7 @@ impl AppConfig {
             std::process::exit(0);
         }
 
+        // If the config file exists, load it
         let config = Config::builder()
             .add_source(config::File::from(config_path))
             .add_source(

@@ -3,14 +3,16 @@ use crate::api::imgbb::*;
 use crate::api::ops::*;
 use crate::audio::transcode::*;
 use crate::config::AppConfig;
-use crate::torrent::create_or_verify_torrent;
 use album::Albums;
 use api::ptpimg::PTPImgAPI;
+use api::red::RedAPI;
 use clap::arg;
 use clap::command;
 use clap::Parser;
 use dialoguer::Select;
 use image::cover;
+use torrent::Source;
+use torrent::Torrent;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,7 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     util::check_config_dir_permissions(&config.directory, &config.destination).await?;
 
-    let ops_api = OpsAPI::new(&config.torrent_api_key, "https://orpheus.network");
+    let ops_api = OpsAPI::new(&config.ops_api_key, "https://orpheus.network");
+    let red_api = RedAPI::new(&config.red_api_key, "https://redacted.sh");
 
     // Verify at least one Image hosting service is configured
     let (imgbb_api, ptpimg_api) = validate_image_hosting_config(&config).unwrap();
@@ -264,15 +267,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Processing {} version", version);
             println!("Folder: {}", folder.display());
 
+            // Ask user where they want to upload the torrent file
+            let selection = Select::new()
+                .with_prompt("Choose a destination for the torrent file")
+                .item("OPS")
+                .item("RED")
+                .item("Both")
+                .default(0)
+                .interact()?;
+
+            let source = match selection {
+                0 => Source::OPS,
+                1 => Source::RED,
+                2 => Source::Both,
+                _ => unreachable!(),
+            };
+
             // Create or verify torrent file
-            let torrent_file =
-                match create_or_verify_torrent(&folder, &config.directory, &config).await {
-                    Ok(file) => file,
-                    Err(e) => {
-                        eprintln!("Error with torrent file: {}. Skipping this version.", e);
-                        continue;
-                    }
-                };
+            let torrent = Torrent::new(folder.clone(), source, config.clone());
 
             if config.skip_flac16_upload && (version == Version::FLAC16)
             {
@@ -285,12 +297,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Upload torrent
-            if let Err(e) = ops_api
-                .upload_torrent(&torrent_file, album.clone(), config.dry_run)
-                .await
-            {
-                eprintln!("Error uploading torrent: {}. Skipping this version.", e);
+            let torrent_paths = torrent.create()?;
+
+            if torrent_paths.is_empty() {
+                eprintln!("No torrent files created. Skipping this version.");
                 continue;
+            }
+
+            // Iterate over the torrent files and upload them
+            for torrent_file in torrent_paths.clone() {
+                if !torrent_file.exists() {
+                    eprintln!("Torrent file not found. Skipping this version.");
+                    continue;
+                }
+
+                if torrent_file.file_name().unwrap().to_str().unwrap().contains("OPS") {
+                    ops_api.upload_torrent(&torrent_file, album.clone(), config.dry_run).await?;
+                } else if torrent_file.file_name().unwrap().to_str().unwrap().contains("RED") {
+                    red_api.upload_torrent(&torrent_file, album.clone(), config.dry_run).await?;
+                } else {
+                    unreachable!()
+                }
             }
 
             println!("Successfully processed {} version\n", version);
@@ -298,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Move files if not a dry run
             if !config.dry_run {
                 if let Err(e) =
-                    move_processed_files(&folder, &torrent_file, &config.destination).await
+                    move_processed_files(&folder, torrent_paths, &config.destination).await
                 {
                     eprintln!("Error moving processed files: {}", e);
                 }
@@ -313,11 +340,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn move_processed_files(
     album_folder: &Path,
-    torrent_file: &Path,
+    torrent_files: Vec<PathBuf>,
     destination: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dest_album_path = destination.join(album_folder.file_name().unwrap());
-    let dest_torrent_path = destination.join(torrent_file.file_name().unwrap());
 
     match move_or_copy_dir(album_folder, &dest_album_path, Duration::from_secs(1)).await {
         Ok(_) => (),
@@ -325,10 +351,14 @@ async fn move_processed_files(
             eprintln!("Error moving album: {}.", e);
         }
     }
-    match move_or_copy_dir(torrent_file, &dest_torrent_path, Duration::from_secs(1)).await {
-        Ok(_) => (),
-        Err(e) => {
-            eprintln!("Error moving torrent: {}.", e);
+
+    for file in torrent_files {
+        let dest_torrent_path = destination.join(file.file_name().unwrap());
+        match move_or_copy_dir(&file, &dest_torrent_path, Duration::from_secs(1)).await {
+            Ok(_) => (),
+            Err(e) => {
+                eprintln!("Error moving torrent file: {}.", e);
+            }
         }
     }
 
@@ -475,6 +505,8 @@ fn check_and_generate_spectrograms(album_folder: &Path) -> Result<(), Box<dyn st
                 .arg(&file)
                 .arg("-n")
                 .arg("spectrogram")
+                .arg("-t") // Set Title
+                .arg(file.file_name().unwrap().to_str().unwrap())
                 .arg("-o")
                 .arg(&output_file)
                 .status()?;

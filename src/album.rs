@@ -3,7 +3,6 @@ use std::{
     fmt::{Display, Formatter}, fs::{self}, path::{Path, PathBuf}, process::Command
 };
 
-use dialoguer::Select;
 use musicbrainz_rs::{
     entity::{relations::RelationContent, release::Release},
     Fetch,
@@ -15,7 +14,7 @@ use symphonia::core::{
     probe::Hint,
 };
 
-use crate::genre_mapping::map_genre_to_ops_tag;
+use crate::{api::mappings::ReleaseType, genre_mapping::map_genre_to_ops_tag};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version {
@@ -88,7 +87,7 @@ pub struct Album {
     pub sample_rate: String,
     pub genres: String,
     pub description: String,
-    pub release_type: String,
+    pub release_type: ReleaseType,
     pub path: PathBuf,
     pub cover_image_path: Option<PathBuf>,
     pub cover_image_buf: Option<Vec<u8>>,
@@ -112,7 +111,7 @@ impl Album {
             sample_rate: "None".to_string(),
             genres: "None".to_string(),
             description: "None".to_string(),
-            release_type: "None".to_string(),
+            release_type: ReleaseType::Album,
             path: PathBuf::new(),
             cover_image_path: None,
             cover_image_buf: None,
@@ -272,61 +271,8 @@ impl Album {
             })
             .unwrap_or_else(|| "Unknown".to_string());
 
-        // Ask for release type (Album, EP, Single, etc.)
-        let release_type_choices = vec![
-            "Album",
-            "Soundtrack",
-            "EP",
-            "Anthology",
-            "Compilation",
-            "Sampler",
-            "Single",
-            "Demo",
-            "Live album",
-            "Split",
-            "Remix",
-            "Bootleg",
-            "Interview",
-            "Mixtape",
-            "DJ Mix",
-            "Concert recording",
-            "Unknown",
-        ];
-
-        // Set a default value based on the number of tracks, 1-3 for singles, 4-6 for EPs, 7+ for albums
-        let default_release = match audio_files.len() {
-            1..=3 => 6, // Single
-            4..=6 => 2, // EP
-            _ => 0,     // Album
-        };
-
-        println!("Select release type for {} - {}", artists.join(", "), album_title);
-        let release_type = Select::new()
-            .with_prompt("Select release type")
-            .default(default_release)
-            .items(&release_type_choices)
-            .interact()?;
-
-        let release_type = match release_type {
-            0 => "1", // Album
-            1 => "3", // Soundtrack
-            2 => "5", // EP
-            3 => "6", // Anthology
-            4 => "7", // Compilation
-            5 => "8", // Sampler
-            6 => "9", // Single
-            7 => "10", // Demo
-            8 => "11", // Live album
-            9 => "12", // Split
-            10 => "13", // Remix
-            11 => "14", // Bootleg
-            12 => "15", // Interview
-            13 => "16", // Mixtape
-            14 => "17", // DJ Mix
-            15 => "18", // Concert recording
-            16 => "21", // Unknown
-            _ => unreachable!(),
-        };
+        // Determine release type
+        let release_type = ReleaseType::user_selection_prompt(audio_files.len());
 
         let description = self
             .clone()
@@ -354,7 +300,7 @@ impl Album {
             sample_rate: sample_rate.to_string(),
             genres: genres.trim().to_string(),
             description,
-            release_type: release_type.to_string(),
+            release_type: release_type.clone(),
             path: album_folder.to_path_buf(),
             cover_image_path,
             cover_image_buf,

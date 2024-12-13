@@ -31,20 +31,12 @@ impl OpsAPI {
         let torrent_content = tokio::fs::read(torrent_file).await?;
         let file_name = torrent_file.file_name().unwrap().to_str().unwrap();
 
-        // ['ID' =>  1, 'Name' => 'Album'],
-        // ['ID' =>  3, 'Name' => 'Soundtrack'],
-        // ['ID' =>  5, 'Name' => 'EP'],
-        // ['ID' =>  6, 'Name' => 'Anthology'],
-        // ['ID' =>  7, 'Name' => 'Compilation'],
-        // ['ID' =>  8, 'Name' => 'Sampler'],
-        // ['ID' =>  9, 'Name' => 'Single'],
-
         let artists: Vec<&str> = album_info.artist.split(", ").collect();
 
         let mut form_data = vec![
             ("file_input", format!("(binary data: {})", file_name)),
             ("type", "0".to_string()), // Music
-            ("releasetype", album_info.release_type),
+            ("releasetype", album_info.release_type.map_to_ops_string()),
             ("title", album_info.album.clone()),
             ("year", album_info.year.to_string()),
             ("media", album_info.media.clone()),
