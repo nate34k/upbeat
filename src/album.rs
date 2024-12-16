@@ -271,6 +271,10 @@ impl Album {
             })
             .unwrap_or_else(|| "Unknown".to_string());
 
+        // Print Album Artist, and Album Title
+        println!("Album Artist: {}", album_artist);
+        println!("Album Title: {}", album_title);
+
         // Determine release type
         let release_type = ReleaseType::user_selection_prompt(audio_files.len());
 
@@ -285,6 +289,12 @@ impl Album {
 
         // Check for MD5 checksums with "flac -t *.flac"
         verify_flac_files(album_folder.to_path_buf()).await;
+
+        // Warn user if there is no Genre tags, its a fatal error for both RED and OPS
+        if genres.is_empty() {
+            eprintln!("No genre tags found in metadata. Please add genre tags to the files.");
+            return Err("No genre tags found in metadata".into());
+        }
 
         Ok(Album {
             artist: artists.join(", "),

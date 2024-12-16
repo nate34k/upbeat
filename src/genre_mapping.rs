@@ -172,10 +172,12 @@ lazy_static! {
         m.insert("trip hop", "trip.hop");
         m.insert("uk garage", "uk.garage");
         m.insert("vaporwave", "vaporwave");
+        m.insert("video game", "video.game");
         m.insert("vocal jazz", "vocal.jazz");
 
         // Additional mappings
         m.insert("electronica", "electronic"); // electronica is a subgenre of electronic
+        m.insert("Électronique", "electronic"); // Électronique is electronic
 
         m
     };
